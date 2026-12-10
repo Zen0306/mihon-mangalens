@@ -83,9 +83,10 @@ object ReaderBubbleRedrawer {
         val canvas = Canvas(output)
         val typeface = resolveTypeface(context, config.fontStyle)
         val scale = (config.fontScalePercent.coerceIn(70, 150)) / 100f
+        val placedArtworkRects = ArrayList<Rect>()
 
         for (item in located) {
-            typesetBubble(canvas, w, h, item, typeface, config.allCaps, scale)
+            typesetBubble(canvas, w, h, item, typeface, config.allCaps, scale, placedArtworkRects)
         }
 
         return output
@@ -447,27 +448,49 @@ object ReaderBubbleRedrawer {
 
         val rowMinX = IntArray(rh) { rw }
         val rowMaxX = IntArray(rh) { -1 }
+        val colMinY = IntArray(rw) { rh }
+        val colMaxY = IntArray(rw) { -1 }
         for (ry in 0 until rh) {
             val base = ry * rw
             for (rx in 0 until rw) {
                 if (mask[base + rx]) {
                     if (rx < rowMinX[ry]) rowMinX[ry] = rx
                     if (rx > rowMaxX[ry]) rowMaxX[ry] = rx
+                    if (ry < colMinY[rx]) colMinY[rx] = ry
+                    if (ry > colMaxY[rx]) colMaxY[rx] = ry
                 }
             }
         }
 
-        val cL = max(1, oL - 3)
-        val cT = max(1, oT - 3)
-        val cR = min(rw - 2, oR + 3)
-        val cB = min(rh - 2, oB + 3)
-        for (ry in cT..cB) {
-            val sL = rowMinX[ry] + 2
-            val sR = rowMaxX[ry] - 2
+        val fillR = Color.red(item.fillColor)
+        val fillG = Color.green(item.fillColor)
+        val fillB = Color.blue(item.fillColor)
+        val borderMargin = 3
+
+        // Erase the full eroded interior of the enclosed bubble (cleans both main kanji and stripped
+        // furigana/punctuation sitting elsewhere inside the same bubble) while leaving the drawn ink outline intact.
+        for (ry in 1 until rh - 1) {
+            val sL = rowMinX[ry] + borderMargin
+            val sR = rowMaxX[ry] - borderMargin
             if (sR <= sL) continue
             val imgRow = (roi.top + ry) * imgW
-            for (rx in max(cL, sL)..min(cR, sR)) {
-                pixels[imgRow + roi.left + rx] = item.fillColor
+            for (rx in sL..sR) {
+                val sT = colMinY[rx] + borderMargin
+                val sB = colMaxY[rx] - borderMargin
+                if (ry < sT || ry > sB) continue
+                val distEdge = min(min(rx - sL, sR - rx), min(ry - sT, sB - ry))
+                val pIdx = imgRow + roi.left + rx
+                if (distEdge >= 1) {
+                    pixels[pIdx] = item.fillColor
+                } else {
+                    // 1px soft edge feather avoids harsh aliasing against warm/textured bubble paper
+                    val old = pixels[pIdx]
+                    pixels[pIdx] = Color.rgb(
+                        (fillR * 3 + Color.red(old)) shr 2,
+                        (fillG * 3 + Color.green(old)) shr 2,
+                        (fillB * 3 + Color.blue(old)) shr 2,
+                    )
+                }
             }
         }
     }
@@ -612,6 +635,7 @@ object ReaderBubbleRedrawer {
         typeface: Typeface,
         allCaps: Boolean,
         scale: Float,
+        placedArtworkRects: MutableList<Rect>,
     ) {
         val tone = detectTone(item.translatedText)
         val text = if (allCaps) item.translatedText.uppercase(Locale.getDefault()) else item.translatedText
@@ -622,6 +646,11 @@ object ReaderBubbleRedrawer {
             val extra = min(imgW / 6, (90 - targetRect.width()) / 2)
             targetRect.left = (targetRect.left - extra).coerceAtLeast(8)
             targetRect.right = (targetRect.right + extra).coerceAtMost(imgW - 8)
+        }
+
+        if (!item.isEnclosedBubble) {
+            resolveArtworkCollision(targetRect, placedArtworkRects, imgH)
+            placedArtworkRects.add(Rect(targetRect))
         }
 
         val padH = max(4, (targetRect.width() * 0.045f).toInt())
@@ -649,6 +678,7 @@ object ReaderBubbleRedrawer {
             }
         }
 
+        val longestWord = text.split(Regex("\\s+")).maxByOrNull { it.length }.orEmpty()
         val useOvalIndents = item.shape == BubbleShape.OVAL &&
             item.rowLeftFrac != null &&
             item.rowRightFrac != null &&
@@ -658,11 +688,12 @@ object ReaderBubbleRedrawer {
         var lo = minPx
         var hi = maxPx
         var best = lo
-        repeat(8) {
+        repeat(9) {
             val mid = (lo + hi) / 2f
             paint.textSize = mid
+            val wordFits = longestWord.length <= 2 || paint.measureText(longestWord) <= availW * 0.96f
             val layout = buildShapedLayout(text, availW, availH, paint, item, useOvalIndents)
-            if (layout.height <= availH) {
+            if (layout.height <= availH && (wordFits || mid <= minPx * 1.15f)) {
                 best = mid
                 lo = mid
             } else {
@@ -688,6 +719,20 @@ object ReaderBubbleRedrawer {
         }
         fillLayout.draw(canvas)
         canvas.restore()
+    }
+
+    private fun resolveArtworkCollision(candidate: Rect, placed: List<Rect>, imgH: Int) {
+        for (other in placed) {
+            if (!Rect.intersects(candidate, other)) continue
+            val overlapH = min(candidate.bottom, other.bottom) - max(candidate.top, other.top)
+            if (overlapH <= 0) continue
+            val shift = overlapH + 4
+            if (candidate.centerY() >= other.centerY() && candidate.bottom + shift <= imgH - 8) {
+                candidate.offset(0, shift)
+            } else if (candidate.top - shift >= 8) {
+                candidate.offset(0, -shift)
+            }
+        }
     }
 
     /**

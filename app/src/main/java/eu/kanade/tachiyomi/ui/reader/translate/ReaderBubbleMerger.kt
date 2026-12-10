@@ -15,8 +15,9 @@ object ReaderBubbleMerger {
     private val KATAKANA_SFX_REGEX = Regex("^[\\u30A0-\\u30FFーッっ!?！？・]{2,8}$")
     private val REPEATED_CHAR_SFX_REGEX = Regex("^(.)\\1{2,}[!?！？ー]*$")
     private val REPEATED_PAIR_SFX_REGEX = Regex("^(.{2})\\1+[!?！？ー]*$")
-    private val KATAKANA_PROLONGED_MISREAD =
-        Regex("([\\u30A1-\\u30FA])[|｜丨Il1]([\\u30A1-\\u30FAーっッ!?！？。、]|$)")
+    private val KANA_PROLONGED_MISREAD =
+        Regex("([\\u3041-\\u3096\\u30A1-\\u30FA])[|｜丨Il1]([\\u3041-\\u3096\\u30A1-\\u30FAーっッ!?！？。、…]|$)")
+    private val EDGE_BORDER_BARS = Regex("^[|｜丨]+|[|｜丨]+$")
     private val CJK_SPACE_BETWEEN =
         Regex("([\\u3040-\\u30FF\\u4E00-\\u9FFF])\\s+([\\u3040-\\u30FF\\u4E00-\\u9FFF])")
     private val MULTI_DOT = Regex("[・。\\.]{3,}")
@@ -25,13 +26,16 @@ object ReaderBubbleMerger {
         var text = raw
             .replace('\u3000', ' ')
             .replace('\uFF5C', '|')
+            .replace('\uFE19', '…')
+            .replace('\u22EE', '…')
             .trim()
         if (text.isEmpty()) return text
 
         when (sourceLang) {
             TranslateSourceLang.JAPANESE -> {
+                text = EDGE_BORDER_BARS.replace(text, "").trim()
                 repeat(2) {
-                    text = KATAKANA_PROLONGED_MISREAD.replace(text) { m ->
+                    text = KANA_PROLONGED_MISREAD.replace(text) { m ->
                         "${m.groupValues[1]}ー${m.groupValues[2]}"
                     }
                 }
@@ -41,6 +45,7 @@ object ReaderBubbleMerger {
                 text = MULTI_DOT.replace(text, "…")
             }
             TranslateSourceLang.CHINESE -> {
+                text = EDGE_BORDER_BARS.replace(text, "").trim()
                 repeat(2) {
                     text = CJK_SPACE_BETWEEN.replace(text, "$1$2")
                 }

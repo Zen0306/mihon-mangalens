@@ -69,6 +69,8 @@ class ReaderOcrAndTranslator {
             size > 16
     }
 
+    private val detectedMangaLangs = java.util.concurrent.ConcurrentHashMap<Long, TranslateSourceLang>()
+
     @Synchronized
     private fun getRecognizer(lang: TranslateSourceLang): TextRecognizer {
         if (activeOcrLang == lang && recognizer != null) return recognizer!!
@@ -110,18 +112,57 @@ class ReaderOcrAndTranslator {
         bitmap: Bitmap,
         config: ReaderTranslateConfig,
     ): List<ReaderMergedBubble> {
-        val client = getRecognizer(config.sourceLang)
-        val raw = recognizeTiled(client, bitmap)
+        var effectiveLang = config.sourceLang
+        var raw: List<ReaderOcrElement>
+
+        if (config.sourceLang == TranslateSourceLang.AUTO) {
+            val cached = if (config.mangaId > 0L) detectedMangaLangs[config.mangaId] else null
+            if (cached != null) {
+                effectiveLang = cached
+                raw = recognizeTiled(getRecognizer(effectiveLang), bitmap)
+            } else {
+                // Probe with Japanese recognizer first (reads Japanese, Chinese Kanji, and Latin);
+                // if output lacks Kana/Kanji and is sparse, probe Korean Hangul too.
+                val jpProbe = recognizeTiled(getRecognizer(TranslateSourceLang.JAPANESE), bitmap)
+                val detected = ReaderTranslationPolisher.detectScriptLanguage(jpProbe.map { it.text })
+                if (detected == TranslateSourceLang.JAPANESE || detected == TranslateSourceLang.CHINESE) {
+                    effectiveLang = detected
+                    raw = jpProbe
+                } else {
+                    val krProbe = recognizeTiled(getRecognizer(TranslateSourceLang.KOREAN), bitmap)
+                    val krDetected = ReaderTranslationPolisher.detectScriptLanguage(krProbe.map { it.text })
+                    if (krDetected == TranslateSourceLang.KOREAN) {
+                        effectiveLang = TranslateSourceLang.KOREAN
+                        raw = krProbe
+                    } else {
+                        effectiveLang = detected ?: TranslateSourceLang.AUTO
+                        raw = if (jpProbe.size >= krProbe.size) jpProbe else krProbe
+                    }
+                }
+                if (config.mangaId > 0L && effectiveLang != TranslateSourceLang.AUTO) {
+                    detectedMangaLangs[config.mangaId] = effectiveLang
+                }
+            }
+        } else {
+            raw = recognizeTiled(getRecognizer(effectiveLang), bitmap)
+        }
+
+        val effectiveConfig = if (effectiveLang != config.sourceLang) {
+            config.copy(sourceLang = effectiveLang)
+        } else {
+            config
+        }
+
         var merged = ReaderBubbleMerger.merge(
             rawElements = raw,
-            sourceLang = config.sourceLang,
+            sourceLang = effectiveConfig.sourceLang,
             imageWidth = bitmap.width,
             imageHeight = bitmap.height,
-            filterFurigana = config.filterFurigana,
-            filterSfx = config.filterSfx,
+            filterFurigana = effectiveConfig.filterFurigana,
+            filterSfx = effectiveConfig.filterSfx,
         )
-        if (config.smallTextBoost && merged.isNotEmpty()) {
-            merged = refineSmallBubbles(client, bitmap, merged, config)
+        if (effectiveConfig.smallTextBoost && merged.isNotEmpty()) {
+            merged = refineSmallBubbles(getRecognizer(effectiveConfig.sourceLang), bitmap, merged, effectiveConfig)
         }
         return merged
     }
@@ -296,14 +337,24 @@ class ReaderOcrAndTranslator {
         }
 
         val lowTarget = (total * 0.04f).toInt()
+        val medianTarget = total / 2
         val highTarget = (total * 0.94f).toInt()
         var acc = 0
         var pLow = 0
+        var pMedian = 128
         var pHigh = 255
         for (v in 0..255) {
             acc += hist[v]
             if (acc >= lowTarget) {
                 pLow = v
+                break
+            }
+        }
+        acc = 0
+        for (v in 0..255) {
+            acc += hist[v]
+            if (acc >= medianTarget) {
+                pMedian = v
                 break
             }
         }
@@ -317,6 +368,7 @@ class ReaderOcrAndTranslator {
         }
 
         val span = (pHigh - pLow).coerceAtLeast(36)
+        val isDarkBubble = pMedian < 108
         val isNoisyScreentone = highFreqTransitions > total * 0.16f
 
         if (isNoisyScreentone && w >= 5 && h >= 5) {
@@ -351,7 +403,9 @@ class ReaderOcrAndTranslator {
                 stretched < 38 -> 0
                 else -> ((stretched - 128) * 1.18f + 128f).roundToInt().coerceIn(0, 255)
             }
-            pixels[i] = Color.rgb(boosted, boosted, boosted)
+            // ML Kit OCR is dramatically more accurate on dark ink over light background
+            val finalLuma = if (isDarkBubble) 255 - boosted else boosted
+            pixels[i] = Color.rgb(finalLuma, finalLuma, finalLuma)
         }
         bitmap.setPixels(pixels, 0, w, 0, 0, w, h)
     }
@@ -457,7 +511,7 @@ class ReaderOcrAndTranslator {
                     visionResult,
                     ReaderGlossaryProcessor.LockedBatch(visionResult, emptyMap()),
                     glossaryEntries,
-                )
+                ).map { ReaderTranslationPolisher.polish(it, config.targetLang) }
                 recordContext(config.mangaId, polished)
                 return@withContext polished
             }
@@ -471,9 +525,22 @@ class ReaderOcrAndTranslator {
         config: ReaderTranslateConfig,
     ): List<String> = withContext(Dispatchers.IO) {
         if (texts.isEmpty()) return@withContext emptyList()
-        if (config.sourceLang.code == config.targetLang.code) return@withContext texts
+        val effectiveSource = if (config.sourceLang == TranslateSourceLang.AUTO && config.mangaId > 0L) {
+            detectedMangaLangs[config.mangaId] ?: config.sourceLang
+        } else {
+            config.sourceLang
+        }
+        val resolvedConfig = if (effectiveSource != config.sourceLang) {
+            config.copy(sourceLang = effectiveSource)
+        } else {
+            config
+        }
+        if (resolvedConfig.sourceLang.code == resolvedConfig.targetLang.code) return@withContext texts
 
-        val glossaryEntries = ReaderGlossaryProcessor.parseEntries(config.glossary, config.mangaGlossary)
+        val glossaryEntries = ReaderGlossaryProcessor.parseEntries(
+            resolvedConfig.glossary,
+            resolvedConfig.mangaGlossary,
+        )
         val glossarySig = glossaryEntries.hashCode()
 
         val results = arrayOfNulls<String>(texts.size)
@@ -481,7 +548,7 @@ class ReaderOcrAndTranslator {
 
         synchronized(textCache) {
             for (i in texts.indices) {
-                val key = cacheKey(config, glossarySig, texts[i])
+                val key = cacheKey(resolvedConfig, glossarySig, texts[i])
                 val hit = textCache[key]
                 if (hit != null) {
                     results[i] = hit
@@ -493,9 +560,10 @@ class ReaderOcrAndTranslator {
 
         if (misses.isNotEmpty()) {
             val uniqueTexts = misses.values.map { texts[it.first()] }
-            val recent = getRecentContext(config.mangaId)
+            val recent = getRecentContext(resolvedConfig.mangaId)
 
-            val translated = translateWithFallbackChain(uniqueTexts, config, glossaryEntries, recent)
+            val translated = translateWithFallbackChain(uniqueTexts, resolvedConfig, glossaryEntries, recent)
+                .map { ReaderTranslationPolisher.polish(it, resolvedConfig.targetLang) }
 
             synchronized(textCache) {
                 var k = 0
@@ -503,14 +571,14 @@ class ReaderOcrAndTranslator {
                     val orig = texts[indices.first()]
                     val tx = translated.getOrElse(k) { orig }
                     for (idx in indices) results[idx] = tx
-                    textCache[cacheKey(config, glossarySig, orig)] = tx
+                    textCache[cacheKey(resolvedConfig, glossarySig, orig)] = tx
                     k++
                 }
             }
         }
 
         val finalList = results.mapIndexed { idx, v -> v ?: texts[idx] }
-        recordContext(config.mangaId, finalList)
+        recordContext(resolvedConfig.mangaId, finalList)
         finalList
     }
 
@@ -569,9 +637,22 @@ class ReaderOcrAndTranslator {
         return uniqueTexts
     }
 
+    fun invalidateTexts(texts: List<String>) {
+        if (texts.isEmpty()) return
+        val targets = texts.map { it.trim() }.toSet()
+        synchronized(textCache) {
+            val it = textCache.keys.iterator()
+            while (it.hasNext()) {
+                val key = it.next()
+                if (targets.any { t -> key.endsWith("|$t") }) it.remove()
+            }
+        }
+    }
+
     fun clearContextAndCache() {
         synchronized(textCache) { textCache.clear() }
         synchronized(mangaContexts) { mangaContexts.clear() }
+        detectedMangaLangs.clear()
     }
 
     private fun getRecentContext(mangaId: Long): List<String> = synchronized(mangaContexts) {

@@ -20,8 +20,12 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
 import logcat.LogPriority
 import okio.Buffer
 import okio.BufferedSource
@@ -33,6 +37,7 @@ import java.io.FileOutputStream
 import java.io.InputStream
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 data class ChapterTranslateProgress(
     val chapterName: String,
@@ -41,12 +46,30 @@ data class ChapterTranslateProgress(
     val isRunning: Boolean,
 )
 
+@Serializable
+data class SavedBubbleRecord(
+    val left: Int,
+    val top: Int,
+    val right: Int,
+    val bottom: Int,
+    val isVerticalOrigin: Boolean,
+    val originalText: String,
+    val translatedText: String,
+)
+
+@Serializable
+data class PageTranslationMetadata(
+    val pageIndex: Int,
+    val engineLabel: String,
+    val bubbles: List<SavedBubbleRecord>,
+)
+
 /**
  * Native Mihon Reader page translator & redrawer injected into ReaderActivity.
  * - Intercepts page image buffers/streams before display in Pager, Webtoon, and WebGPU viewers
- * - Supports 1-tap Raw Peek (show original page without clearing translation cache)
- * - Uses permanent offline storage for batch-translated chapters + 80 MB LRU temp cache
- * - Pre-translates upcoming pages in the background while reading so page turns feel instant
+ * - Supports 1-tap Raw Peek, per-page Bubble Editor instant re-render, and single-page re-translate
+ * - Uses permanent offline storage for saved/edited chapters + 80 MB LRU temp cache
+ * - Adaptive 3-page lookahead pre-translation with bounded concurrency and live status reporting
  */
 @Inject
 @SingleIn(AppScope::class)
@@ -57,7 +80,9 @@ class ReaderPageTranslator(
 
     private val engine = ReaderOcrAndTranslator()
     private val preloadScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val preloadSemaphore = Semaphore(2)
     private val inFlight = ConcurrentHashMap<String, Deferred<File?>>()
+    private val activeForegroundCount = AtomicInteger(0)
 
     private val _peekRaw = MutableStateFlow(false)
     val peekRaw: StateFlow<Boolean> = _peekRaw.asStateFlow()
@@ -65,7 +90,11 @@ class ReaderPageTranslator(
     private val _batchProgress = MutableStateFlow<ChapterTranslateProgress?>(null)
     val batchProgress: StateFlow<ChapterTranslateProgress?> = _batchProgress.asStateFlow()
 
+    private val _activeStatus = MutableStateFlow<String?>(null)
+    val activeStatus: StateFlow<String?> = _activeStatus.asStateFlow()
+
     private var batchJob: Job? = null
+    private var preloadJob: Job? = null
 
     private val cacheDir: File by lazy {
         File(context.cacheDir, "mangalens_pages").apply { mkdirs() }
@@ -131,7 +160,9 @@ class ReaderPageTranslator(
         }
 
         val rawBytes = rawBuffer.clone().readByteArray()
-        val translatedFile = getOrTranslate(key, rawBytes, config, permanent = false) ?: return rawBuffer
+        val translatedFile = withForegroundStatus(page.index, config) {
+            getOrTranslate(key, page.index, rawBytes, config, permanent = false)
+        } ?: return rawBuffer
         return withContext(Dispatchers.IO) {
             translatedFile.inputStream().use { Buffer().readFrom(it) }
         }
@@ -159,7 +190,9 @@ class ReaderPageTranslator(
             return ByteArrayInputStream(rawBytes)
         }
 
-        val translatedFile = getOrTranslate(key, rawBytes, config, permanent = false)
+        val translatedFile = withForegroundStatus(page.index, config) {
+            getOrTranslate(key, page.index, rawBytes, config, permanent = false)
+        }
         return if (translatedFile != null && translatedFile.exists()) {
             translatedFile.inputStream()
         } else {
@@ -168,8 +201,8 @@ class ReaderPageTranslator(
     }
 
     /**
-     * Silently pre-translates the next 2 already-loaded pages in the background while the reader
-     * is reading the current page so page flips feel instantaneous.
+     * Adaptive 3-page lookahead pre-translation: cancels stale jobs if the reader skips ahead,
+     * and bounds concurrent OCR/translation to 2 workers so reading stays buttery smooth.
      */
     fun preloadAhead(pages: List<ReaderPage>?, currentIndex: Int) {
         if (_peekRaw.value || pages.isNullOrEmpty()) return
@@ -177,23 +210,131 @@ class ReaderPageTranslator(
         val config = currentConfig(mangaId)
         if (!config.enabled) return
 
-        for (offset in 1..2) {
-            val next = pages.getOrNull(currentIndex + offset) ?: continue
-            if (next.status != Page.State.Ready) continue
-            val streamFn = next.stream ?: continue
-            val key = pageCacheKey(next, config)
-            if (findCachedFile(key) != null || inFlight.containsKey(key)) continue
+        preloadJob?.cancel()
+        preloadJob = preloadScope.launch {
+            for (offset in 1..3) {
+                val next = pages.getOrNull(currentIndex + offset) ?: continue
+                if (next.status != Page.State.Ready) continue
+                val streamFn = next.stream ?: continue
+                val key = pageCacheKey(next, config)
+                if (findCachedFile(key) != null || inFlight.containsKey(key)) continue
 
-            preloadScope.launch {
-                try {
-                    val bytes = withContext(Dispatchers.IO) { streamFn().use { it.readBytes() } }
-                    val probe = Buffer().write(bytes)
-                    if (!ImageUtil.isAnimatedAndSupported(probe)) {
-                        val _ = getOrTranslate(key, bytes, config, permanent = false)
+                launch {
+                    preloadSemaphore.withPermit {
+                        try {
+                            val bytes = withContext(Dispatchers.IO) { streamFn().use { it.readBytes() } }
+                            val probe = Buffer().write(bytes)
+                            if (!ImageUtil.isAnimatedAndSupported(probe)) {
+                                val _ = getOrTranslate(key, next.index, bytes, config, permanent = false)
+                            }
+                        } catch (_: Throwable) {
+                        }
                     }
-                } catch (_: Throwable) {
                 }
             }
+        }
+    }
+
+    /**
+     * Loads the saved bubble OCR + translation metadata for [page] so the user can inspect
+     * or edit individual speech bubbles right inside the reader.
+     */
+    suspend fun loadPageMetadata(page: ReaderPage): PageTranslationMetadata? = withContext(Dispatchers.IO) {
+        val mangaId = runCatching { page.chapter.chapter.mangaId }.getOrDefault(0L)
+        val config = currentConfig(mangaId)
+        val key = pageCacheKey(page, config)
+        val metaFile = findMetaFile(key) ?: return@withContext null
+        runCatching {
+            Json.decodeFromString<PageTranslationMetadata>(metaFile.readText())
+        }.getOrNull()
+    }
+
+    /**
+     * Re-renders [page] instantly (~40ms, zero OCR or API calls) using the user's edited bubble
+     * texts, storing the result permanently so edits persist offline.
+     */
+    fun applyBubbleEdits(
+        page: ReaderPage,
+        editedRecords: List<SavedBubbleRecord>,
+        onComplete: (Boolean) -> Unit,
+    ) {
+        preloadScope.launch {
+            val ok = runCatching {
+                val mangaId = runCatching { page.chapter.chapter.mangaId }.getOrDefault(0L)
+                val config = currentConfig(mangaId)
+                val key = pageCacheKey(page, config)
+                val streamFn = page.stream ?: return@runCatching false
+                val rawBytes = withContext(Dispatchers.IO) { streamFn().use { it.readBytes() } }
+                val bitmap = decodeSafeBitmap(rawBytes) ?: return@runCatching false
+                try {
+                    val bubbles = editedRecords.map {
+                        ReaderMergedBubble(
+                            text = it.originalText,
+                            left = it.left,
+                            top = it.top,
+                            right = it.right,
+                            bottom = it.bottom,
+                            isVerticalOrigin = it.isVerticalOrigin,
+                        )
+                    }
+                    val translations = editedRecords.map { it.translatedText }
+                    val redrawn = ReaderBubbleRedrawer.redrawPage(
+                        context = context,
+                        rawBitmap = bitmap,
+                        bubbles = bubbles,
+                        translations = translations,
+                        config = config,
+                    )
+                    try {
+                        withContext(Dispatchers.IO) {
+                            val destFile = savedFile(key)
+                            writeAtomicJpeg(redrawn, destFile)
+                            writeAtomicMeta(
+                                PageTranslationMetadata(
+                                    pageIndex = page.index,
+                                    engineLabel = "Edited",
+                                    bubbles = editedRecords,
+                                ),
+                                savedMetaFile(key),
+                            )
+                            val _ = cacheFile(key).delete()
+                            val _ = cacheMetaFile(key).delete()
+                        }
+                        true
+                    } finally {
+                        if (!redrawn.isRecycled) redrawn.recycle()
+                    }
+                } finally {
+                    if (!bitmap.isRecycled) bitmap.recycle()
+                }
+            }.getOrDefault(false)
+
+            withContext(Dispatchers.Main) { onComplete(ok) }
+        }
+    }
+
+    /**
+     * Invalidates only [page]'s cached files & text entries so the reader performs a fresh
+     * OCR + translation pass for that single page.
+     */
+    fun retranslateSinglePage(page: ReaderPage, onReadyToReload: () -> Unit) {
+        preloadScope.launch {
+            val mangaId = runCatching { page.chapter.chapter.mangaId }.getOrDefault(0L)
+            val config = currentConfig(mangaId)
+            val key = pageCacheKey(page, config)
+
+            val meta = loadPageMetadata(page)
+            if (meta != null) {
+                engine.invalidateTexts(meta.bubbles.map { it.originalText })
+            }
+            withContext(Dispatchers.IO) {
+                val _ = cacheFile(key).delete()
+                val _ = cacheMetaFile(key).delete()
+                val _ = savedFile(key).delete()
+                val _ = savedMetaFile(key).delete()
+            }
+            resetPeekRaw()
+            withContext(Dispatchers.Main) { onReadyToReload() }
         }
     }
 
@@ -222,12 +363,16 @@ class ReaderPageTranslator(
             try {
                 for (page in pages) {
                     val key = pageCacheKey(page, config)
-                    val savedFile = savedFile(key)
-                    if (!savedFile.exists() || savedFile.length() == 0L) {
+                    val savedImg = savedFile(key)
+                    if (!savedImg.exists() || savedImg.length() == 0L) {
                         val existingTemp = cacheFile(key)
                         if (existingTemp.exists() && existingTemp.length() > 0L) {
                             withContext(Dispatchers.IO) {
-                                existingTemp.copyTo(savedFile, overwrite = true)
+                                val _ = existingTemp.copyTo(savedImg, overwrite = true)
+                                val tempMeta = cacheMetaFile(key)
+                                if (tempMeta.exists()) {
+                                    val _ = tempMeta.copyTo(savedMetaFile(key), overwrite = true)
+                                }
                             }
                         } else {
                             if (page.status != Page.State.Ready) {
@@ -242,7 +387,7 @@ class ReaderPageTranslator(
                                     val bytes = withContext(Dispatchers.IO) { streamFn().use { it.readBytes() } }
                                     val probe = Buffer().write(bytes)
                                     if (!ImageUtil.isAnimatedAndSupported(probe)) {
-                                        val _ = getOrTranslate(key, bytes, config, permanent = true)
+                                        val _ = getOrTranslate(key, page.index, bytes, config, permanent = true)
                                     }
                                 }
                             }
@@ -267,24 +412,51 @@ class ReaderPageTranslator(
     fun clearCache(includePermanentSaved: Boolean = false) {
         engine.clearContextAndCache()
         preloadScope.launch(Dispatchers.IO) {
-            cacheDir.listFiles()?.forEach { it.delete() }
+            cacheDir.listFiles()?.forEach { val _ = it.delete() }
             if (includePermanentSaved) {
-                savedDir.listFiles()?.forEach { it.delete() }
+                savedDir.listFiles()?.forEach { val _ = it.delete() }
+            }
+        }
+    }
+
+    private suspend fun <T> withForegroundStatus(
+        pageIndex: Int,
+        config: ReaderTranslateConfig,
+        block: suspend () -> T,
+    ): T {
+        val label = if (config.effectiveVisionMode) {
+            "Vision AI p.${pageIndex + 1}…"
+        } else {
+            "Translating p.${pageIndex + 1}…"
+        }
+        activeForegroundCount.incrementAndGet()
+        _activeStatus.value = label
+        return try {
+            block()
+        } finally {
+            if (activeForegroundCount.decrementAndGet() <= 0) {
+                activeForegroundCount.set(0)
+                _activeStatus.value = null
             }
         }
     }
 
     private suspend fun getOrTranslate(
         key: String,
+        pageIndex: Int,
         rawBytes: ByteArray,
         config: ReaderTranslateConfig,
         permanent: Boolean,
     ): File? {
         val targetFile = if (permanent) savedFile(key) else cacheFile(key)
+        val targetMeta = if (permanent) savedMetaFile(key) else cacheMetaFile(key)
         val existing = findCachedFile(key)
         if (existing != null) {
             if (permanent && existing != targetFile) {
-                withContext(Dispatchers.IO) { existing.copyTo(targetFile, overwrite = true) }
+                withContext(Dispatchers.IO) {
+                    val _ = existing.copyTo(targetFile, overwrite = true)
+                    findMetaFile(key)?.let { val _ = it.copyTo(targetMeta, overwrite = true) }
+                }
                 return targetFile
             }
             return existing
@@ -293,7 +465,7 @@ class ReaderPageTranslator(
         val deferred = inFlight.computeIfAbsent(key) {
             preloadScope.async(Dispatchers.Default) {
                 try {
-                    performTranslateAndRedraw(rawBytes, config, targetFile, permanent)
+                    performTranslateAndRedraw(pageIndex, rawBytes, config, targetFile, targetMeta, permanent)
                 } finally {
                     inFlight.remove(key)
                 }
@@ -303,9 +475,11 @@ class ReaderPageTranslator(
     }
 
     private suspend fun performTranslateAndRedraw(
+        pageIndex: Int,
         rawBytes: ByteArray,
         config: ReaderTranslateConfig,
         destFile: File,
+        destMetaFile: File,
         permanent: Boolean,
     ): File? {
         val bitmap = decodeSafeBitmap(rawBytes) ?: return null
@@ -324,13 +498,24 @@ class ReaderPageTranslator(
 
             try {
                 withContext(Dispatchers.IO) {
-                    val parentDir = destFile.parentFile ?: cacheDir
-                    parentDir.mkdirs()
-                    val tmp = File(parentDir, "${destFile.name}.tmp")
-                    FileOutputStream(tmp).use { fos ->
-                        redrawn.compress(Bitmap.CompressFormat.JPEG, 92, fos)
+                    writeAtomicJpeg(redrawn, destFile)
+                    val records = bubbles.mapIndexed { idx, b ->
+                        SavedBubbleRecord(
+                            left = b.left,
+                            top = b.top,
+                            right = b.right,
+                            bottom = b.bottom,
+                            isVerticalOrigin = b.isVerticalOrigin,
+                            originalText = b.text,
+                            translatedText = translations.getOrElse(idx) { b.text },
+                        )
                     }
-                    tmp.renameTo(destFile)
+                    val engineLabel = if (config.effectiveVisionMode) {
+                        "${config.engine.label} Vision"
+                    } else {
+                        config.engine.label
+                    }
+                    writeAtomicMeta(PageTranslationMetadata(pageIndex, engineLabel, records), destMetaFile)
                     if (!permanent) trimDiskCacheIfNeeded()
                 }
                 destFile
@@ -345,9 +530,27 @@ class ReaderPageTranslator(
         }
     }
 
+    private fun writeAtomicJpeg(bitmap: Bitmap, destFile: File) {
+        val parentDir = destFile.parentFile ?: cacheDir
+        val _ = parentDir.mkdirs()
+        val tmp = File(parentDir, "${destFile.name}.tmp")
+        FileOutputStream(tmp).use { fos ->
+            val _ = bitmap.compress(Bitmap.CompressFormat.JPEG, 92, fos)
+        }
+        val _ = tmp.renameTo(destFile)
+    }
+
+    private fun writeAtomicMeta(meta: PageTranslationMetadata, destFile: File) {
+        val parentDir = destFile.parentFile ?: cacheDir
+        val _ = parentDir.mkdirs()
+        val tmp = File(parentDir, "${destFile.name}.tmp")
+        tmp.writeText(Json.encodeToString(meta))
+        val _ = tmp.renameTo(destFile)
+    }
+
     private fun decodeSafeBitmap(bytes: ByteArray): Bitmap? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        val _ = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
         val w = bounds.outWidth
         val h = bounds.outHeight
         if (w <= 0 || h <= 0) return null
@@ -382,9 +585,19 @@ class ReaderPageTranslator(
         return null
     }
 
+    private fun findMetaFile(key: String): File? {
+        val permanent = savedMetaFile(key)
+        if (permanent.exists() && permanent.length() > 0L) return permanent
+        val temp = cacheMetaFile(key)
+        if (temp.exists() && temp.length() > 0L) return temp
+        return null
+    }
+
     private fun cacheFile(key: String): File = File(cacheDir, "$key.jpg")
+    private fun cacheMetaFile(key: String): File = File(cacheDir, "$key.json")
 
     private fun savedFile(key: String): File = File(savedDir, "$key.jpg")
+    private fun savedMetaFile(key: String): File = File(savedDir, "$key.json")
 
     private fun trimDiskCacheIfNeeded() {
         val files = cacheDir.listFiles() ?: return
@@ -394,7 +607,7 @@ class ReaderPageTranslator(
         for (f in sorted) {
             if (totalBytes <= MAX_DISK_CACHE_BYTES * 0.75) break
             totalBytes -= f.length()
-            f.delete()
+            val _ = f.delete()
         }
     }
 

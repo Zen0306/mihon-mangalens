@@ -7,9 +7,10 @@ import org.junit.jupiter.api.Test
 class ReaderBubbleMergerTest {
 
     @Test
-    fun `cleans misread katakana prolonged vowel marks and stray CJK spaces`() {
+    fun `cleans misread kana prolonged vowel marks, vertical ellipsis, border bars, and stray CJK spaces`() {
         ReaderBubbleMerger.cleanText("ス|パI", TranslateSourceLang.JAPANESE) shouldBe "スーパー"
-        ReaderBubbleMerger.cleanText("お前 は 誰だ", TranslateSourceLang.JAPANESE) shouldBe "お前は誰だ"
+        ReaderBubbleMerger.cleanText("え|っ︙", TranslateSourceLang.JAPANESE) shouldBe "えーっ…"
+        ReaderBubbleMerger.cleanText("|お前 は 誰だ｜", TranslateSourceLang.JAPANESE) shouldBe "お前は誰だ"
     }
 
     @Test

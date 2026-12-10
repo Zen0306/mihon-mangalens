@@ -15,6 +15,9 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -26,10 +29,16 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -81,6 +90,7 @@ import eu.kanade.presentation.reader.ReaderPageIndicator
 import eu.kanade.presentation.reader.ReadingModeSelectDialog
 import eu.kanade.presentation.reader.appbars.ReaderAppBars
 import eu.kanade.presentation.reader.components.ChapterNavigatorType
+import eu.kanade.presentation.reader.settings.BubbleEditorDialog
 import eu.kanade.presentation.reader.settings.ReaderSettingsDialog
 import eu.kanade.presentation.util.LEGACY_STORAGE_PERMISSION
 import eu.kanade.presentation.util.hasLegacyStoragePermission
@@ -100,6 +110,8 @@ import eu.kanade.tachiyomi.ui.reader.setting.ReaderOrientation
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderPreferences
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderSettingsViewModel
 import eu.kanade.tachiyomi.ui.reader.setting.ReadingMode
+import eu.kanade.tachiyomi.ui.reader.translate.PageTranslationMetadata
+import eu.kanade.tachiyomi.ui.reader.translate.ReaderGlossaryProcessor
 import eu.kanade.tachiyomi.ui.reader.translate.ReaderPageTranslator
 import eu.kanade.tachiyomi.ui.reader.translate.TranslateSourceLang
 import eu.kanade.tachiyomi.ui.reader.translate.TranslateTargetLang
@@ -307,6 +319,42 @@ class ReaderActivity : BaseActivity() {
                     )
                 }
 
+                val activeTranslateStatus by pageTranslator.activeStatus.collectAsState()
+                val batchStatus by pageTranslator.batchProgress.collectAsState()
+                val livePillText = activeTranslateStatus
+                    ?: batchStatus?.takeIf { it.isRunning }?.let { "Saving offline: ${it.done}/${it.total}…" }
+                AnimatedVisibility(
+                    visible = livePillText != null,
+                    enter = fadeIn(),
+                    exit = fadeOut(),
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .statusBarsPadding()
+                        .padding(top = 12.dp),
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(20.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.90f),
+                        tonalElevation = 4.dp,
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 2.dp,
+                            )
+                            Text(
+                                text = livePillText.orEmpty(),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                    }
+                }
+
                 if (flashOnPageChange) {
                     DisplayRefreshHost(hostState = displayRefreshHost)
                 }
@@ -331,6 +379,8 @@ class ReaderActivity : BaseActivity() {
                     },
                 )
             }
+
+            var bubbleEditorTarget by remember { mutableStateOf<Pair<ReaderPage, PageTranslationMetadata>?>(null) }
 
             val onDismissRequest = viewModel::closeDialog
             when (val dialog = state.dialog) {
@@ -397,6 +447,7 @@ class ReaderActivity : BaseActivity() {
                     )
                 }
                 is ReaderViewModel.Dialog.PageActions -> {
+                    val autoTranslateActive by readerPreferences.autoTranslateEnabled.collectAsState()
                     ReaderPageActionsDialog(
                         onDismissRequest = onDismissRequest,
                         onSetAsCover = viewModel::setAsCover,
@@ -409,9 +460,70 @@ class ReaderActivity : BaseActivity() {
                                 requestStoragePermission.launch(LEGACY_STORAGE_PERMISSION)
                             }
                         },
+                        showTranslateActions = autoTranslateActive,
+                        onEditBubbles = {
+                            val targetPage = dialog.page
+                            lifecycleScope.launch {
+                                val meta = pageTranslator.loadPageMetadata(targetPage)
+                                if (meta != null && meta.bubbles.isNotEmpty()) {
+                                    bubbleEditorTarget = targetPage to meta
+                                } else {
+                                    menuToggleToast?.cancel()
+                                    menuToggleToast = toast("No translated bubbles saved on this page yet")
+                                }
+                            }
+                        },
+                        onRetranslatePage = {
+                            pageTranslator.retranslateSinglePage(dialog.page) {
+                                viewModel.reloadForTranslationChange()
+                                menuToggleToast?.cancel()
+                                menuToggleToast = toast("Re-translating page ${dialog.page.index + 1}…")
+                            }
+                        },
                     )
                 }
                 null -> {}
+            }
+
+            val activeEditor = bubbleEditorTarget
+            if (activeEditor != null) {
+                val (targetPage, meta) = activeEditor
+                BubbleEditorDialog(
+                    metadata = meta,
+                    mangaTitle = state.manga?.title,
+                    onDismissRequest = { bubbleEditorTarget = null },
+                    onApplyEdits = { editedRecords ->
+                        bubbleEditorTarget = null
+                        pageTranslator.applyBubbleEdits(targetPage, editedRecords) { ok ->
+                            if (ok) {
+                                viewModel.reloadForTranslationChange()
+                                menuToggleToast?.cancel()
+                                menuToggleToast = toast("Page ${targetPage.index + 1} redrawn")
+                            } else {
+                                menuToggleToast?.cancel()
+                                menuToggleToast = toast("Could not redraw page")
+                            }
+                        }
+                    },
+                    onRetranslatePage = {
+                        bubbleEditorTarget = null
+                        pageTranslator.retranslateSinglePage(targetPage) {
+                            viewModel.reloadForTranslationChange()
+                            menuToggleToast?.cancel()
+                            menuToggleToast = toast("Re-translating page ${targetPage.index + 1}…")
+                        }
+                    },
+                    onAddGlossaryEntry = { src, dst ->
+                        val mangaId = state.manga?.id ?: targetPage.chapter.chapter.mangaId
+                        if (mangaId > 0L) {
+                            val currentJson = readerPreferences.autoTranslateMangaGlossaries.get()
+                            val existing = ReaderGlossaryProcessor.readMangaGlossary(currentJson, mangaId)
+                            val appended = if (existing.isBlank()) "$src=$dst" else "$existing\n$src=$dst"
+                            val nextJson = ReaderGlossaryProcessor.writeMangaGlossary(currentJson, mangaId, appended)
+                            readerPreferences.autoTranslateMangaGlossaries.set(nextJson)
+                        }
+                    },
+                )
             }
         }
 
