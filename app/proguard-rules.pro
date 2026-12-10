@@ -91,3 +91,8 @@
     public <init>();
     public void destroy();
 }
+
+# MangaLens ML Kit OCR
+-keep class com.google.mlkit.** { *; }
+-dontwarn com.google.mlkit.**
+-dontwarn com.google.android.gms.**

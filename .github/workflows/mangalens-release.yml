@@ -1,0 +1,76 @@
+name: Build Mihon Lens Release
+
+on:
+  push:
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: 'ubuntu-26.04'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up JDK
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          java-version-file: .github/.java-version
+          distribution: temurin
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+
+      - name: Check code format & run unit tests
+        run: ./gradlew spotlessCheck testDebugUnitTest --no-daemon
+
+      - name: Build Mihon Lens APKs
+        run: ./gradlew assembleRelease -Pdist=ci --no-daemon
+
+      - name: Prepare Release APKs
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -e
+          mkdir -p release-apks
+          cp app/build/outputs/apk/release/app-arm64-v8a-release.apk "release-apks/mihon-lens-arm64-v8a-${TAG_NAME}.apk"
+          cp app/build/outputs/apk/release/app-armeabi-v7a-release.apk "release-apks/mihon-lens-armeabi-v7a-${TAG_NAME}.apk"
+          cp app/build/outputs/apk/release/app-universal-release.apk "release-apks/mihon-lens-universal-${TAG_NAME}.apk"
+
+      - name: Upload APK Artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mihon-lens-apks
+          path: release-apks/*.apk
+
+      - name: Publish GitHub Release (on tag push)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -e
+          NOTES="Mihon Lens (${TAG_NAME}) — Custom Mihon fork with native MangaLens auto-translation, speech-bubble cleaning/redrawing, artwork inpainting, comic fonts (Balsamiq Comic & Comic Neue), and background lookahead pre-translation built directly into Mihon's reader (Pager, Webtoon & WebGPU).
+
+          ### Which APK should I install?
+          - **mihon-lens-arm64-v8a-${TAG_NAME}.apk** — Recommended for virtually all modern Android phones & tablets
+          - **mihon-lens-armeabi-v7a-${TAG_NAME}.apk** — Older 32-bit ARM Android devices
+          - **mihon-lens-universal-${TAG_NAME}.apk** — Works on any device architecture
+
+          ### Highlights
+          - **Installs side-by-side** with official Mihon (\`app.mihon.mangalens\`) — restore your \`.tachibk\` backup right in!
+          - **1-Tap Auto-Translate toggle** right in the reader bottom bar + full **Translate** settings tab
+          - **100% Free out of the box** (Free Online batch translator + on-device Play Services ML Kit OCR; optional BYO Gemini Flash / OpenAI / DeepL keys + glossary)
+          - **Smooth zooming & panning**: translations are redrawn straight into the manga pages and cached on disk for instant revisits"
+
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" release-apks/*.apk --clobber
+          else
+            gh release create "$TAG_NAME" release-apks/*.apk \
+              --title "Mihon Lens $TAG_NAME" \
+              --notes "$NOTES"
+          fi

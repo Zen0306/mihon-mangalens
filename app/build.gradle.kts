@@ -35,10 +35,10 @@ android {
     namespace = "eu.kanade.tachiyomi"
 
     defaultConfig {
-        applicationId = "app.mihon"
+        applicationId = "app.mihon.mangalens"
 
         versionCode = 39
-        versionName = "0.21.3"
+        versionName = "0.21.3-mangalens"
 
         buildConfigField("boolean", "TELEMETRY_INCLUDED", "${Config.includeTelemetry}")
         buildConfigField("boolean", "UPDATER_ENABLED", "${Config.enableUpdater}")
@@ -323,6 +323,12 @@ dependencies {
     // GraphQL generation
     implementation(libs.apollo)
     implementation(libs.apollo.adapters)
+
+    // Native MangaLens thin on-device OCR (downloads only needed models via Play Services)
+    implementation("com.google.android.gms:play-services-mlkit-text-recognition:19.0.1")
+    implementation("com.google.android.gms:play-services-mlkit-text-recognition-japanese:16.0.1")
+    implementation("com.google.android.gms:play-services-mlkit-text-recognition-korean:16.0.1")
+    implementation("com.google.android.gms:play-services-mlkit-text-recognition-chinese:16.0.1")
 
     // Tests
     testImplementation(libs.bundles.test)

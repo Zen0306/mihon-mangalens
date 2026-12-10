@@ -100,6 +100,9 @@ import eu.kanade.tachiyomi.ui.reader.setting.ReaderOrientation
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderPreferences
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderSettingsViewModel
 import eu.kanade.tachiyomi.ui.reader.setting.ReadingMode
+import eu.kanade.tachiyomi.ui.reader.translate.ReaderPageTranslator
+import eu.kanade.tachiyomi.ui.reader.translate.TranslateSourceLang
+import eu.kanade.tachiyomi.ui.reader.translate.TranslateTargetLang
 import eu.kanade.tachiyomi.ui.reader.viewer.LocalPageColorFilter
 import eu.kanade.tachiyomi.ui.reader.viewer.Viewer
 import eu.kanade.tachiyomi.ui.reader.viewer.ViewerEasing
@@ -152,6 +155,8 @@ class ReaderActivity : BaseActivity() {
     @Inject private lateinit var readerPreferences: ReaderPreferences
 
     @Inject private lateinit var preferences: BasePreferences
+
+    @Inject lateinit var pageTranslator: ReaderPageTranslator
 
     val viewModel by viewModels<ReaderViewModel> { graph.viewModelFactory }
     val settingsViewModel by viewModels<ReaderSettingsViewModel> {
@@ -335,6 +340,11 @@ class ReaderActivity : BaseActivity() {
                         onShowMenus = { setMenuVisibility(true) },
                         onHideMenus = { setMenuVisibility(false) },
                         viewModel = settingsViewModel,
+                        onApplyTranslateChanges = viewModel::reloadForTranslationChange,
+                        onClearTranslateCache = {
+                            pageTranslator.clearCache()
+                            viewModel.reloadForTranslationChange()
+                        },
                     )
                 }
                 is ReaderViewModel.Dialog.ReadingModeSelect -> {
@@ -688,6 +698,7 @@ class ReaderActivity : BaseActivity() {
         val verticalNavigatorOnLeft by readerPreferences.verticalNavigatorOnLeft.collectAsState()
         val verticalNavigatorHeight by readerPreferences.verticalNavigatorHeight.collectAsState()
         val autoScroll by readerPreferences.autoScroll.collectAsState()
+        val translateEnabled by readerPreferences.autoTranslateEnabled.collectAsState()
 
         ReaderAppBars(
             visible = state.menuVisible,
@@ -748,6 +759,16 @@ class ReaderActivity : BaseActivity() {
                 val enabled = viewModel.toggleCropBorders()
                 menuToggleToast?.cancel()
                 menuToggleToast = toast(if (enabled) MR.strings.on else MR.strings.off)
+            },
+            translateEnabled = translateEnabled,
+            onClickToggleTranslate = {
+                val enabled = viewModel.toggleAutoTranslate()
+                val src = TranslateSourceLang.fromCode(readerPreferences.autoTranslateSourceLang.get()).shortBadge
+                val dst = TranslateTargetLang.fromCode(readerPreferences.autoTranslateTargetLang.get()).shortBadge
+                menuToggleToast?.cancel()
+                menuToggleToast = toast(
+                    if (enabled) "Auto-Translate ON ($src → $dst)" else "Auto-Translate OFF",
+                )
             },
             onClickSettings = viewModel::openSettingsDialog,
         )
@@ -905,6 +926,7 @@ class ReaderActivity : BaseActivity() {
      */
     fun onPageSelected(page: ReaderPage) {
         viewModel.onPageSelected(page)
+        pageTranslator.preloadAhead(page.chapter.pages, page.index)
     }
 
     /**

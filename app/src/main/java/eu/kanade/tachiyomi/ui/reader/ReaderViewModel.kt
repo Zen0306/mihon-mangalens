@@ -901,6 +901,19 @@ class ReaderViewModel(
         }
     }
 
+    fun toggleAutoTranslate(): Boolean {
+        val enabled = readerPreferences.autoTranslateEnabled.toggle()
+        reloadForTranslationChange()
+        return enabled
+    }
+
+    fun reloadForTranslationChange() {
+        val currChapters = state.value.viewerChapters ?: return
+        val currChapter = currChapters.currChapter
+        currChapter.requestedPage = currChapter.chapter.lastPageRead
+        eventChannel.trySend(Event.ReloadViewerChapters)
+    }
+
     /**
      * Generate a filename for the given [manga] and [page]
      */

@@ -24,11 +24,14 @@ fun ReaderSettingsDialog(
     onShowMenus: () -> Unit,
     onHideMenus: () -> Unit,
     viewModel: ReaderSettingsViewModel,
+    onApplyTranslateChanges: () -> Unit = {},
+    onClearTranslateCache: () -> Unit = {},
 ) {
     val tabTitles = listOf(
         stringResource(MR.strings.pref_category_reading_mode),
         stringResource(MR.strings.pref_category_general),
         stringResource(MR.strings.custom_filter),
+        "Translate",
     )
     val pagerState = rememberPagerState { tabTitles.size }
 
@@ -63,6 +66,19 @@ fun ReaderSettingsDialog(
                     0 -> ReadingModePage(viewModel)
                     1 -> GeneralPage(viewModel)
                     2 -> ColorFilterPage(viewModel)
+                    3 -> TranslateSettingsPage(
+                        viewModel = viewModel,
+                        onApplyAndReload = {
+                            onApplyTranslateChanges()
+                            onDismissRequest()
+                            onShowMenus()
+                        },
+                        onClearCacheAndReload = {
+                            onClearTranslateCache()
+                            onDismissRequest()
+                            onShowMenus()
+                        },
+                    )
                 }
             }
         }

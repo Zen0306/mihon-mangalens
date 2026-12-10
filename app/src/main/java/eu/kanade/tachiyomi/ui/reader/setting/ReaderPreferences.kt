@@ -115,6 +115,39 @@ class ReaderPreferences(
 
     val webtoonDisableZoomOut: Preference<Boolean> = preferenceStore.getBoolean("webtoon_disable_zoom_out", false)
 
+    // region Auto-Translate (MangaLens)
+
+    val autoTranslateEnabled: Preference<Boolean> = preferenceStore.getBoolean("mangalens_enabled", false)
+
+    val autoTranslateSourceLang: Preference<String> = preferenceStore.getString("mangalens_source_lang", "ja")
+
+    val autoTranslateTargetLang: Preference<String> = preferenceStore.getString("mangalens_target_lang", "en")
+
+    val autoTranslateEngine: Preference<String> = preferenceStore.getString("mangalens_engine", "google_free")
+
+    val autoTranslateFontStyle: Preference<String> = preferenceStore.getString("mangalens_font_style", "balsamiq")
+
+    val autoTranslateFilterFurigana: Preference<Boolean> = preferenceStore.getBoolean("mangalens_filter_furigana", true)
+
+    val autoTranslateFilterSfx: Preference<Boolean> = preferenceStore.getBoolean("mangalens_filter_sfx", true)
+
+    val autoTranslateSmallTextBoost: Preference<Boolean> = preferenceStore.getBoolean(
+        "mangalens_small_text_boost",
+        true,
+    )
+
+    val autoTranslateAllCaps: Preference<Boolean> = preferenceStore.getBoolean("mangalens_all_caps", false)
+
+    val autoTranslateFontScale: Preference<Int> = preferenceStore.getInt("mangalens_font_scale", 100)
+
+    val autoTranslateApiKey: Preference<String> = preferenceStore.getString("mangalens_api_key", "")
+
+    val autoTranslateApiModel: Preference<String> = preferenceStore.getString("mangalens_api_model", "")
+
+    val autoTranslateApiBaseUrl: Preference<String> = preferenceStore.getString("mangalens_api_base_url", "")
+
+    val autoTranslateGlossary: Preference<String> = preferenceStore.getString("mangalens_glossary", "")
+
     // endregion
 
     // region Split two-page spread

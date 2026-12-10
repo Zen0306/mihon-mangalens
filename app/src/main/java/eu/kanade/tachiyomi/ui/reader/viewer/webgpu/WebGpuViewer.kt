@@ -1258,7 +1258,9 @@ open class WebGpuViewer(
             val started = SystemClock.uptimeMillis()
             var done = false
             try {
-                buildPage(page, ImageDecoder.open(input), streaming = false) { false }
+                activity.pageTranslator.translateStreamIfEnabled(page.page, input).use { displayInput ->
+                    buildPage(page, ImageDecoder.open(displayInput), streaming = false) { false }
+                }
                 done = true
             } finally {
                 val ms = SystemClock.uptimeMillis() - started
@@ -1278,6 +1280,7 @@ open class WebGpuViewer(
 
     /** Decodes [page] while it downloads; on failure the whole-file decode takes over. */
     private fun startStreamDecode(page: ViewerReaderPage, live: DownloadStream) {
+        if (activity.pageTranslator.isEnabled()) return
         synchronized(lock) {
             if (!pageInCache(page) || page.isDecoded || page.streamedFrom?.get() === live) return
             page.streamedFrom = WeakReference(live)
