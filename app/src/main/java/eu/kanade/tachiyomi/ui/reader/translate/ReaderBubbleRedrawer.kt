@@ -27,6 +27,7 @@ object ReaderBubbleRedrawer {
     enum class BubbleShape {
         OVAL,
         RECTANGLE,
+        OPEN_BUBBLE,
         ARTWORK,
     }
 
@@ -48,7 +49,8 @@ object ReaderBubbleRedrawer {
         val rowLeftFrac: FloatArray? = null,
         val rowRightFrac: FloatArray? = null,
     ) {
-        val isEnclosedBubble: Boolean get() = shape != BubbleShape.ARTWORK
+        val isEnclosedBubble: Boolean get() = shape == BubbleShape.OVAL || shape == BubbleShape.RECTANGLE
+        val usesCleanPaperFill: Boolean get() = shape != BubbleShape.ARTWORK
     }
 
     fun redrawPage(
@@ -61,7 +63,17 @@ object ReaderBubbleRedrawer {
         val located = bubbles.mapIndexedNotNull { idx, b ->
             val translated = translations.getOrNull(idx)?.trim().orEmpty()
             if (translated.isEmpty()) return@mapIndexedNotNull null
-            locateBubble(rawBitmap, Rect(b.left, b.top, b.right, b.bottom), translated)
+            val item = locateBubble(rawBitmap, Rect(b.left, b.top, b.right, b.bottom), translated)
+            // Skip tiny isolated 1-char non-bubble artwork glitches (stray lines/digits on clothes or walls)
+            if (item.shape == BubbleShape.ARTWORK &&
+                b.text.length == 1 &&
+                translated.length <= 2 &&
+                !translated.contains('!') &&
+                !translated.contains('?')
+            ) {
+                return@mapIndexedNotNull null
+            }
+            item
         }
         if (located.isEmpty()) return rawBitmap.copy(Bitmap.Config.ARGB_8888, false)
 
@@ -72,10 +84,10 @@ object ReaderBubbleRedrawer {
         output.getPixels(pixels, 0, w, 0, 0, w, h)
 
         for (item in located) {
-            if (item.isEnclosedBubble) {
-                cleanEnclosedBubble(pixels, w, h, item)
-            } else {
-                inpaintArtworkText(pixels, w, h, item)
+            when (item.shape) {
+                BubbleShape.OVAL, BubbleShape.RECTANGLE -> cleanEnclosedBubble(pixels, w, h, item)
+                BubbleShape.OPEN_BUBBLE -> cleanOpenBubble(pixels, w, h, item)
+                BubbleShape.ARTWORK -> inpaintArtworkText(pixels, w, h, item)
             }
         }
         output.setPixels(pixels, 0, w, 0, 0, w, h)
@@ -219,11 +231,24 @@ object ReaderBubbleRedrawer {
         val escaped = tail == 0 || edges >= 3 || fillRatio > 0.72f || maxGx <= minGx || maxGy <= minGy
 
         if (escaped) {
+            val isOpenBubble = borderRingMatchesBg(bitmap, clamped, bg.color) >= 0.78f
+            val openSafe = if (isOpenBubble) {
+                val padX = max(8, (clamped.width() * 0.14f).toInt())
+                val padY = max(6, (clamped.height() * 0.10f).toInt())
+                Rect(
+                    (clamped.left - padX).coerceAtLeast(4),
+                    (clamped.top - padY).coerceAtLeast(4),
+                    (clamped.right + padX).coerceAtMost(bw - 4),
+                    (clamped.bottom + padY).coerceAtMost(bh - 4),
+                )
+            } else {
+                clamped
+            }
             return LocatedBubble(
                 ocrRect = clamped,
-                bubbleBounds = clamped,
-                safeTextRect = clamped,
-                shape = BubbleShape.ARTWORK,
+                bubbleBounds = openSafe,
+                safeTextRect = openSafe,
+                shape = if (isOpenBubble) BubbleShape.OPEN_BUBBLE else BubbleShape.ARTWORK,
                 fillColor = bg.color,
                 textColor = if (isDark) Color.rgb(245, 246, 250) else Color.rgb(18, 18, 22),
                 isDarkBubble = isDark,
@@ -495,6 +520,81 @@ object ReaderBubbleRedrawer {
         }
     }
 
+    private fun borderRingMatchesBg(bitmap: Bitmap, rect: Rect, bgColor: Int): Float {
+        val maxX = bitmap.width - 1
+        val maxY = bitmap.height - 1
+        val bgR = Color.red(bgColor)
+        val bgG = Color.green(bgColor)
+        val bgB = Color.blue(bgColor)
+        val stepX = max(1, rect.width() / 6)
+        val stepY = max(1, rect.height() / 6)
+        var hits = 0
+        var total = 0
+
+        fun probe(x: Int, y: Int) {
+            val c = bitmap.getPixel(x.coerceIn(0, maxX), y.coerceIn(0, maxY))
+            if (abs(Color.red(c) - bgR) <= 40 &&
+                abs(Color.green(c) - bgG) <= 40 &&
+                abs(Color.blue(c) - bgB) <= 40
+            ) {
+                hits++
+            }
+            total++
+        }
+
+        for (i in 0..6) {
+            probe(rect.left + i * stepX, rect.top - 3)
+            probe(rect.left + i * stepX, rect.bottom + 3)
+            probe(rect.left - 3, rect.top + i * stepY)
+            probe(rect.right + 3, rect.top + i * stepY)
+        }
+        return if (total > 0) hits.toFloat() / total else 0f
+    }
+
+    /**
+     * Cleans open / broken-outline speech bubbles using a soft elliptical feathered fill
+     * centered on the OCR region so nearby hair or panel art outside the ellipse stays untouched.
+     */
+    private fun cleanOpenBubble(pixels: IntArray, imgW: Int, imgH: Int, item: LocatedBubble) {
+        val padX = max(6, (item.ocrRect.width() * 0.14f).toInt())
+        val padY = max(5, (item.ocrRect.height() * 0.12f).toInt())
+        val left = (item.ocrRect.left - padX).coerceAtLeast(0)
+        val top = (item.ocrRect.top - padY).coerceAtLeast(0)
+        val right = (item.ocrRect.right + padX).coerceAtMost(imgW - 1)
+        val bottom = (item.ocrRect.bottom + padY).coerceAtMost(imgH - 1)
+        val cx = (left + right) / 2f
+        val cy = (top + bottom) / 2f
+        val rx = max(8f, (right - left) / 2f)
+        val ry = max(8f, (bottom - top) / 2f)
+        val fillR = Color.red(item.fillColor)
+        val fillG = Color.green(item.fillColor)
+        val fillB = Color.blue(item.fillColor)
+
+        for (y in top..bottom) {
+            val ny = (y - cy) / ry
+            val ny2 = ny * ny
+            if (ny2 > 1f) continue
+            val row = y * imgW
+            for (x in left..right) {
+                val nx = (x - cx) / rx
+                val dist2 = nx * nx + ny2
+                if (dist2 > 1f) continue
+                val pIdx = row + x
+                if (dist2 <= 0.72f) {
+                    pixels[pIdx] = item.fillColor
+                } else {
+                    val alpha = ((1f - dist2) / 0.28f).coerceIn(0f, 1f)
+                    val old = pixels[pIdx]
+                    pixels[pIdx] = Color.rgb(
+                        (fillR * alpha + Color.red(old) * (1f - alpha)).roundToInt(),
+                        (fillG * alpha + Color.green(old) * (1f - alpha)).roundToInt(),
+                        (fillB * alpha + Color.blue(old) * (1f - alpha)).roundToInt(),
+                    )
+                }
+            }
+        }
+    }
+
     /**
      * Directional distance-weighted diffusion inpainting for text sitting directly on artwork.
      * Cardinal neighbors get 2x weight vs diagonal neighbors to better preserve gradients and lines.
@@ -642,13 +742,13 @@ object ReaderBubbleRedrawer {
         if (text.isEmpty()) return
 
         val targetRect = Rect(item.safeTextRect)
-        if (!item.isEnclosedBubble && targetRect.width() < 90 && text.length > 4) {
+        if (!item.usesCleanPaperFill && targetRect.width() < 90 && text.length > 4) {
             val extra = min(imgW / 6, (90 - targetRect.width()) / 2)
             targetRect.left = (targetRect.left - extra).coerceAtLeast(8)
             targetRect.right = (targetRect.right + extra).coerceAtMost(imgW - 8)
         }
 
-        if (!item.isEnclosedBubble) {
+        if (!item.usesCleanPaperFill) {
             resolveArtworkCollision(targetRect, placedArtworkRects, imgH)
             placedArtworkRects.add(Rect(targetRect))
         }
@@ -671,7 +771,7 @@ object ReaderBubbleRedrawer {
             this.typeface = typeface
             if (tone == TextTone.SHOUT) isFakeBoldText = true
             if (tone == TextTone.THOUGHT) textSkewX = -0.16f
-            color = if (!item.isEnclosedBubble) {
+            color = if (!item.usesCleanPaperFill) {
                 if (item.isDarkBubble) Color.WHITE else Color.rgb(18, 18, 22)
             } else {
                 item.textColor
@@ -708,7 +808,7 @@ object ReaderBubbleRedrawer {
 
         canvas.save()
         canvas.translate(offsetX, offsetY)
-        if (!item.isEnclosedBubble) {
+        if (!item.usesCleanPaperFill) {
             val strokePaint = TextPaint(paint).apply {
                 style = Paint.Style.STROKE
                 strokeJoin = Paint.Join.ROUND

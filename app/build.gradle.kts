@@ -37,8 +37,8 @@ android {
     defaultConfig {
         applicationId = "app.mihon.mangalens"
 
-        versionCode = 41
-        versionName = "0.21.3-mangalens.3"
+        versionCode = 42
+        versionName = "0.21.3-mangalens.4"
 
         buildConfigField("boolean", "TELEMETRY_INCLUDED", "${Config.includeTelemetry}")
         buildConfigField("boolean", "UPDATER_ENABLED", "${Config.enableUpdater}")

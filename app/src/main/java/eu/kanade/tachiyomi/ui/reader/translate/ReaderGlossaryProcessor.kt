@@ -22,12 +22,30 @@ object ReaderGlossaryProcessor {
     private val PAIR_SPLIT_REGEX = Regex("\\s*(?:=>|->|=|:|＝|：)\\s*")
     private val TOKEN_RESTORE_REGEX = Regex("(?i)\\bZ\\s*X\\s*Q\\s*(\\d+)\\s*K\\b")
 
+    private val DEFAULT_JP_HONORIFICS = listOf(
+        GlossaryEntry("お兄ちゃん", "Onii-chan"),
+        GlossaryEntry("お姉ちゃん", "Onee-chan"),
+        GlossaryEntry("お兄様", "Onii-sama"),
+        GlossaryEntry("お姉様", "Onee-sama"),
+        GlossaryEntry("先輩", "Senpai"),
+        GlossaryEntry("後輩", "Kouhai"),
+    )
+
     /**
      * Merges [globalGlossary] and [mangaGlossary], giving [mangaGlossary] priority on duplicate keys.
+     * When [includeHonorificDefaults] is true, adds common Japanese manga titles at lowest priority
+     * so even Free Online preserves them unless overridden by the user.
      * Results are sorted longest-source-first so full names lock before partial matches.
      */
-    fun parseEntries(globalGlossary: String, mangaGlossary: String): List<GlossaryEntry> {
+    fun parseEntries(
+        globalGlossary: String,
+        mangaGlossary: String,
+        includeHonorificDefaults: Boolean = false,
+    ): List<GlossaryEntry> {
         val merged = LinkedHashMap<String, String>()
+        if (includeHonorificDefaults) {
+            DEFAULT_JP_HONORIFICS.forEach { merged[it.source] = it.target }
+        }
         parseRaw(globalGlossary).forEach { merged[it.source] = it.target }
         parseRaw(mangaGlossary).forEach { merged[it.source] = it.target }
         return merged.entries

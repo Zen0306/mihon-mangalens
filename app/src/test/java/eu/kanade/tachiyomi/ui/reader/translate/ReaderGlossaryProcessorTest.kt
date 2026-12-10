@@ -56,4 +56,16 @@ class ReaderGlossaryProcessorTest {
         ReaderGlossaryProcessor.readMangaGlossary(afterClear, 101L) shouldBe ""
         ReaderGlossaryProcessor.readMangaGlossary(afterClear, 202L) shouldBe "炭治郎=Tanjiro"
     }
+
+    @Test
+    fun `applies Japanese honorific defaults at lowest priority when enabled`() {
+        val entries = ReaderGlossaryProcessor.parseEntries(
+            globalGlossary = "",
+            mangaGlossary = "先輩=Senior",
+            includeHonorificDefaults = true,
+        )
+
+        entries.first { it.source == "先輩" }.target shouldBe "Senior"
+        entries.first { it.source == "お兄ちゃん" }.target shouldBe "Onii-chan"
+    }
 }

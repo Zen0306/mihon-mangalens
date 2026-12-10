@@ -25,6 +25,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -32,11 +33,14 @@ import eu.kanade.presentation.components.TabbedDialogPaddings
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderSettingsViewModel
 import eu.kanade.tachiyomi.ui.reader.translate.ChapterTranslateProgress
 import eu.kanade.tachiyomi.ui.reader.translate.ReaderGlossaryProcessor
+import eu.kanade.tachiyomi.ui.reader.translate.ReaderMangaSettingsStore
+import eu.kanade.tachiyomi.ui.reader.translate.ReaderOcrAndTranslator
 import eu.kanade.tachiyomi.ui.reader.translate.TranslateEngine
 import eu.kanade.tachiyomi.ui.reader.translate.TranslateFontStyle
 import eu.kanade.tachiyomi.ui.reader.translate.TranslateHonorificMode
 import eu.kanade.tachiyomi.ui.reader.translate.TranslateSourceLang
 import eu.kanade.tachiyomi.ui.reader.translate.TranslateTargetLang
+import kotlinx.coroutines.launch
 import mihon.icons.materialsymbols.MaterialSymbols
 import mihon.icons.materialsymbols.roundedfilled.Visibility
 import mihon.icons.materialsymbols.roundedfilled.VisibilityOff
@@ -51,15 +55,22 @@ internal fun ColumnScope.TranslateSettingsPage(
     batchProgress: ChapterTranslateProgress?,
     onApplyAndReload: () -> Unit,
     onBatchTranslateChapter: () -> Unit,
+    onExportChapterCbz: () -> Unit,
     onCancelBatchTranslate: () -> Unit,
+    onEditCurrentPageBubbles: () -> Unit,
+    onTestApiKey: suspend (Long) -> ReaderOcrAndTranslator.ApiKeyTestResult,
     onClearCacheAndReload: () -> Unit,
 ) {
     val prefs = viewModel.preferences
     val manga by viewModel.mangaFlow.collectAsState()
     val mangaId = manga?.id ?: 0L
     val mangaTitle = manga?.title
+    val scope = rememberCoroutineScope()
 
-    val sourceCode by prefs.autoTranslateSourceLang.collectAsState()
+    val globalEnabled by prefs.autoTranslateEnabled.collectAsState()
+    val perMangaMode by prefs.autoTranslatePerMangaMode.collectAsState()
+    val mangaSettingsJson by prefs.autoTranslateMangaSettings.collectAsState()
+    val globalSourceCode by prefs.autoTranslateSourceLang.collectAsState()
     val targetCode by prefs.autoTranslateTargetLang.collectAsState()
     val engineId by prefs.autoTranslateEngine.collectAsState()
     val fontId by prefs.autoTranslateFontStyle.collectAsState()
@@ -70,22 +81,63 @@ internal fun ColumnScope.TranslateSettingsPage(
     val globalGlossary by prefs.autoTranslateGlossary.collectAsState()
     val allMangaGlossaries by prefs.autoTranslateMangaGlossaries.collectAsState()
 
+    val effectiveEnabled = remember(perMangaMode, globalEnabled, mangaSettingsJson, mangaId) {
+        ReaderMangaSettingsStore.resolveEnabled(perMangaMode, globalEnabled, mangaSettingsJson, mangaId)
+    }
+    val effectiveSource = remember(perMangaMode, globalSourceCode, mangaSettingsJson, mangaId) {
+        ReaderMangaSettingsStore.resolveSourceLang(perMangaMode, globalSourceCode, mangaSettingsJson, mangaId)
+    }
+
     val activeEngine = TranslateEngine.fromId(engineId)
     val seriesGlossary = remember(allMangaGlossaries, mangaId) {
         ReaderGlossaryProcessor.readMangaGlossary(allMangaGlossaries, mangaId)
     }
 
+    var testingKey by remember { mutableStateOf(false) }
+    var testResult by remember { mutableStateOf<ReaderOcrAndTranslator.ApiKeyTestResult?>(null) }
+
     CheckboxItem(
-        label = "Auto-translate & redraw pages",
-        pref = prefs.autoTranslateEnabled,
+        label = if (perMangaMode && !mangaTitle.isNullOrBlank()) {
+            "Auto-translate this series (${mangaTitle.take(20)})"
+        } else {
+            "Auto-translate & redraw pages"
+        },
+        checked = effectiveEnabled,
+        onClick = {
+            val next = !effectiveEnabled
+            if (perMangaMode && mangaId > 0L) {
+                val updated = ReaderMangaSettingsStore.write(mangaSettingsJson, mangaId) {
+                    it.copy(enabled = next)
+                }
+                prefs.autoTranslateMangaSettings.set(updated)
+            } else {
+                prefs.autoTranslateEnabled.set(next)
+            }
+        },
     )
 
-    ChipSectionHeader("Source language")
+    CheckboxItem(
+        label = "Remember ON/OFF & source language per manga",
+        pref = prefs.autoTranslatePerMangaMode,
+    )
+
+    ChipSectionHeader(
+        if (perMangaMode && mangaId > 0L) "Source language (this series)" else "Source language",
+    )
     ChipFlow {
         TranslateSourceLang.entries.forEach { lang ->
             FilterChip(
-                selected = sourceCode == lang.code,
-                onClick = { prefs.autoTranslateSourceLang.set(lang.code) },
+                selected = effectiveSource.code == lang.code,
+                onClick = {
+                    if (perMangaMode && mangaId > 0L) {
+                        val updated = ReaderMangaSettingsStore.write(mangaSettingsJson, mangaId) {
+                            it.copy(sourceLangCode = lang.code)
+                        }
+                        prefs.autoTranslateMangaSettings.set(updated)
+                    } else {
+                        prefs.autoTranslateSourceLang.set(lang.code)
+                    }
+                },
                 label = { Text(lang.label) },
             )
         }
@@ -107,7 +159,10 @@ internal fun ColumnScope.TranslateSettingsPage(
         TranslateEngine.entries.forEach { engine ->
             FilterChip(
                 selected = engineId == engine.id,
-                onClick = { prefs.autoTranslateEngine.set(engine.id) },
+                onClick = {
+                    prefs.autoTranslateEngine.set(engine.id)
+                    testResult = null
+                },
                 label = { Text(engine.label) },
             )
         }
@@ -178,6 +233,31 @@ internal fun ColumnScope.TranslateSettingsPage(
                     .padding(horizontal = TabbedDialogPaddings.Horizontal, vertical = 4.dp),
             )
         }
+        OutlinedButton(
+            enabled = !testingKey,
+            onClick = {
+                testingKey = true
+                testResult = null
+                scope.launch {
+                    testResult = onTestApiKey(mangaId)
+                    testingKey = false
+                }
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = TabbedDialogPaddings.Horizontal, vertical = 4.dp),
+        ) {
+            Text(if (testingKey) "Testing ${activeEngine.label} key…" else "Test API key")
+        }
+        val probe = testResult
+        if (probe != null) {
+            Text(
+                text = probe.message,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (probe.ok) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                modifier = Modifier.padding(horizontal = TabbedDialogPaddings.Horizontal, vertical = 2.dp),
+            )
+        }
     }
 
     ChipSectionHeader("Honorifics & style")
@@ -236,7 +316,7 @@ internal fun ColumnScope.TranslateSettingsPage(
 
     CheckboxItem(label = "Strip Japanese furigana", pref = prefs.autoTranslateFilterFurigana)
     CheckboxItem(label = "Skip stylized SFX", pref = prefs.autoTranslateFilterSfx)
-    CheckboxItem(label = "2× small-text & screentone OCR boost", pref = prefs.autoTranslateSmallTextBoost)
+    CheckboxItem(label = "2× small-text, dark-bubble & screentone OCR boost", pref = prefs.autoTranslateSmallTextBoost)
     CheckboxItem(label = "ALL-CAPS manga lettering", pref = prefs.autoTranslateAllCaps)
 
     SliderItem(
@@ -249,6 +329,17 @@ internal fun ColumnScope.TranslateSettingsPage(
         pillColor = MaterialTheme.colorScheme.surfaceContainerHighest,
     )
 
+    if (effectiveEnabled) {
+        OutlinedButton(
+            onClick = onEditCurrentPageBubbles,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = TabbedDialogPaddings.Horizontal, vertical = 4.dp),
+        ) {
+            Text("Inspect / edit current page bubbles")
+        }
+    }
+
     if (batchProgress != null && batchProgress.isRunning) {
         val ratio = if (batchProgress.total > 0) {
             batchProgress.done.toFloat() / batchProgress.total.toFloat()
@@ -256,7 +347,7 @@ internal fun ColumnScope.TranslateSettingsPage(
             0f
         }
         Text(
-            text = "Saving offline chapter: ${batchProgress.done} / ${batchProgress.total} pages...",
+            text = "${batchProgress.chapterName}: ${batchProgress.done} / ${batchProgress.total} pages…",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.primary,
             modifier = Modifier.padding(horizontal = TabbedDialogPaddings.Horizontal, vertical = 4.dp),
@@ -273,7 +364,7 @@ internal fun ColumnScope.TranslateSettingsPage(
                 .fillMaxWidth()
                 .padding(horizontal = TabbedDialogPaddings.Horizontal, vertical = 4.dp),
         ) {
-            Text("Cancel chapter pre-translation")
+            Text("Cancel chapter job")
         }
     } else {
         FilledTonalButton(
@@ -282,7 +373,15 @@ internal fun ColumnScope.TranslateSettingsPage(
                 .fillMaxWidth()
                 .padding(horizontal = TabbedDialogPaddings.Horizontal, vertical = 4.dp),
         ) {
-            Text("Pre-translate & save full chapter offline")
+            Text("Pre-translate & save chapter offline")
+        }
+        OutlinedButton(
+            onClick = onExportChapterCbz,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = TabbedDialogPaddings.Horizontal, vertical = 2.dp),
+        ) {
+            Text("Export translated chapter (.cbz to Downloads)")
         }
     }
 

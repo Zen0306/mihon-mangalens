@@ -63,12 +63,11 @@ jobs:
 
           ### Highlights
           - **Installs side-by-side** with official Mihon (\`app.mihon.mangalens\`) — restore your \`.tachibk\` backup right in!
-          - **100% Free out of the box** (multi-endpoint Free Online + on-device Play Services ML Kit OCR + built-in **Offline ML Kit** fallback + **real Auto language detection** across JP/KR/ZH/Latin)
-          - **User-provided API keys (BYO key)**: Optional **Gemini Flash**, **OpenAI-Compatible**, and **DeepL** engines — plus optional **Vision AI Mode** using your own key to read artwork, fix kanji OCR, and capture tone/expressions
-          - **Long-Press Bubble Editor & Instant Redraw**: Long-press any page → **Edit bubbles** to view original OCR text, tweak any bubble (redraws in ~40 ms with zero re-OCR/API call), quick-lock names into the series glossary, or **Re-translate** just that page
-          - **Zero Leftover Furigana + Crisp Comic Typesetting**: Full eroded bubble-interior cleaning removes ghost furigana while keeping crisp ink borders, paired with contour-aware oval text wrapping, no-mid-word-break sizing, collision-safe artwork labels, and comic dialogue polishing
-          - **Dark-Bubble & Screentone OCR Boost**: Automatically inverts white-on-black bubbles and cleans screentone noise before 2.35× small-kanji re-OCR
-          - **Live Status Pill, 1-Tap Raw Peek, 3-Page Adaptive Lookahead & Offline Chapter Save**"
+          - **Per-Manga Auto-Translate & Language Memory**: Turning Translate ON for a Japanese raw manga keeps it OFF on English manga automatically, and remembers JP / KR / ZH / Auto per series
+          - **100% Free out of the box**: 3-tier resilient Free Online (\`translate.googleapis.com\` → \`clients5.google.com\` → \`lingva.ml\`) + Japanese honorific protection + on-device Play Services ML Kit OCR + built-in **Offline ML Kit** fallback + **real Auto language detection**
+          - **User-provided API keys (BYO key) + 1-Tap API Key Tester**: Optional **Gemini Flash**, **OpenAI-Compatible**, and **DeepL** engines (plus **Vision AI Mode**) with instant connection & latency verification
+          - **Clean Broken-Outline Bubbles + Zero Leftover Furigana + Artwork Hallucination Filter**: Soft-feathered open-bubble cleaner, full eroded interior furigana wipe, dark-bubble OCR inversion at all sizes, oval comic typesetting, and automatic filtering of stray 1-char artwork/clothing OCR glitches
+          - **Long-Press Bubble Editor + Export Translated Chapter (.cbz)**: Edit any bubble with ~40 ms instant redraw, quick-lock terms into the series glossary, pre-translate offline, or export a clean \`.cbz\` directly to \`Downloads/MihonLens/\`"
 
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
             gh release upload "$TAG_NAME" release-apks/*.apk --clobber

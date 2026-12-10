@@ -94,4 +94,25 @@ class ReaderBubbleMergerTest {
         merged shouldHaveSize 1
         merged.first().text shouldBe "逃げるぞ"
     }
+
+    @Test
+    fun `drops isolated single-character artwork hallucinations while keeping real bubbles`() {
+        val elements = listOf(
+            ReaderOcrElement("一", left = 120, top = 120, right = 148, bottom = 140),
+            ReaderOcrElement("0", left = 220, top = 400, right = 240, bottom = 425),
+            ReaderOcrElement("大丈夫か", left = 600, top = 200, right = 638, bottom = 330),
+        )
+
+        val merged = ReaderBubbleMerger.merge(
+            rawElements = elements,
+            sourceLang = TranslateSourceLang.JAPANESE,
+            imageWidth = 1000,
+            imageHeight = 1500,
+            filterFurigana = true,
+            filterSfx = true,
+        )
+
+        merged shouldHaveSize 1
+        merged.first().text shouldBe "大丈夫か"
+    }
 }

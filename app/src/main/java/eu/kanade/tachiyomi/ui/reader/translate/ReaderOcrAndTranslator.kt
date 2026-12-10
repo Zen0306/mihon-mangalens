@@ -255,8 +255,9 @@ class ReaderOcrAndTranslator {
         var count = 0
         return bubbles.map { b ->
             val minDim = min(b.width, b.height)
-            val needsBoost = minDim < 104 || b.width < 76 || b.height < 76
-            if (!needsBoost || count >= 10) return@map b
+            val isDarkBg = sampleBubbleBgLuma(bitmap, b) < 108
+            val needsBoost = minDim < 104 || b.width < 76 || b.height < 76 || isDarkBg
+            if (!needsBoost || count >= 12) return@map b
             count++
 
             val pad = max(14, (minDim * 0.28f).toInt())
@@ -268,7 +269,7 @@ class ReaderOcrAndTranslator {
             )
             if (crop.width() < 12 || crop.height() < 12) return@map b
 
-            val scale = min(2.35f, 1400f / max(crop.width(), crop.height()).coerceAtLeast(1)).coerceAtLeast(1.3f)
+            val scale = min(2.35f, 1400f / max(crop.width(), crop.height()).coerceAtLeast(1)).coerceAtLeast(1.25f)
             val dstW = (crop.width() * scale).roundToInt().coerceAtLeast(32)
             val dstH = (crop.height() * scale).roundToInt().coerceAtLeast(32)
             val boosted = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.ARGB_8888)
@@ -308,6 +309,27 @@ class ReaderOcrAndTranslator {
             val refined = ReaderBubbleMerger.cleanText(remerged.joinToString(sep) { it.text }, config.sourceLang)
             if (refined.length >= b.text.length) b.copy(text = refined) else b
         }
+    }
+
+    private fun sampleBubbleBgLuma(bitmap: Bitmap, b: ReaderMergedBubble): Int {
+        val maxX = bitmap.width - 1
+        val maxY = bitmap.height - 1
+        val stepX = max(1, b.width / 4)
+        val stepY = max(1, b.height / 4)
+        var sum = 0
+        var cnt = 0
+        fun sample(x: Int, y: Int) {
+            val c = bitmap.getPixel(x.coerceIn(0, maxX), y.coerceIn(0, maxY))
+            sum += (77 * Color.red(c) + 150 * Color.green(c) + 29 * Color.blue(c)) shr 8
+            cnt++
+        }
+        for (i in 0..4) {
+            sample(b.left + i * stepX, b.top - 2)
+            sample(b.left + i * stepX, b.bottom + 2)
+            sample(b.left - 2, b.top + i * stepY)
+            sample(b.right + 2, b.top + i * stepY)
+        }
+        return if (cnt > 0) sum / cnt else 255
     }
 
     /**
@@ -537,9 +559,14 @@ class ReaderOcrAndTranslator {
         }
         if (resolvedConfig.sourceLang.code == resolvedConfig.targetLang.code) return@withContext texts
 
+        val useHonorificDefaults =
+            resolvedConfig.honorificMode == TranslateHonorificMode.KEEP &&
+                resolvedConfig.sourceLang == TranslateSourceLang.JAPANESE &&
+                resolvedConfig.targetLang == TranslateTargetLang.ENGLISH
         val glossaryEntries = ReaderGlossaryProcessor.parseEntries(
             resolvedConfig.glossary,
             resolvedConfig.mangaGlossary,
+            includeHonorificDefaults = useHonorificDefaults,
         )
         val glossarySig = glossaryEntries.hashCode()
 
@@ -698,10 +725,53 @@ class ReaderOcrAndTranslator {
         return ReaderGlossaryProcessor.restoreTerms(translated, locked, glossaryEntries)
     }
 
+    data class ApiKeyTestResult(
+        val ok: Boolean,
+        val message: String,
+        val latencyMs: Long,
+    )
+
+    /**
+     * Verifies the user's own Gemini, OpenAI-Compatible, or DeepL API key & settings with a
+     * lightweight single-word probe so invalid keys/models are spotted immediately.
+     */
+    suspend fun testApiKey(config: ReaderTranslateConfig): ApiKeyTestResult = withContext(Dispatchers.IO) {
+        if (!config.engine.requiresUserApiKey) {
+            return@withContext ApiKeyTestResult(true, "${config.engine.label} needs no API key", 0L)
+        }
+        if (config.apiKey.isBlank()) {
+            return@withContext ApiKeyTestResult(false, "Enter your ${config.engine.label} API key first", 0L)
+        }
+        val started = System.currentTimeMillis()
+        val sample = listOf("こんにちは")
+        val result = runCatching {
+            when (config.engine) {
+                TranslateEngine.GEMINI -> translateGemini(sample, config, emptyList(), emptyList())
+                TranslateEngine.OPENAI -> translateOpenAi(sample, config, emptyList(), emptyList())
+                TranslateEngine.DEEPL -> translateDeepL(sample, config)
+                else -> sample
+            }
+        }
+        val elapsed = (System.currentTimeMillis() - started).coerceAtLeast(1L)
+        result.fold(
+            onSuccess = { out ->
+                val preview = out.firstOrNull().orEmpty().take(28)
+                ApiKeyTestResult(true, "✓ ${config.engine.label} OK ($elapsed ms · \"$preview\")", elapsed)
+            },
+            onFailure = { err ->
+                val detail = err.message?.take(64) ?: err.javaClass.simpleName
+                ApiKeyTestResult(false, "✗ Failed ($detail)", elapsed)
+            },
+        )
+    }
+
     private suspend fun translateGoogleFree(texts: List<String>, config: ReaderTranslateConfig): List<String> {
         val sl = config.sourceLang.code
         val tl = config.targetLang.code
         if (texts.size == 1) return listOf(translateFreeSingleResilient(texts[0], sl, tl))
+        if (texts.size > 10) {
+            return texts.chunked(10).flatMap { chunk -> translateGoogleFree(chunk, config) }
+        }
 
         val joined = texts.joinToString(BATCH_DELIM)
         val raw = translateFreeSingleResilient(joined, sl, tl)
@@ -716,7 +786,30 @@ class ReaderOcrAndTranslator {
     private fun translateFreeSingleResilient(text: String, sl: String, tl: String): String {
         val primary = runCatching { translateGoogleGtx(text, sl, tl) }.getOrNull()
         if (!primary.isNullOrBlank()) return primary
-        return translateGoogleDictEndpoint(text, sl, tl)
+        val secondary = runCatching { translateGoogleDictEndpoint(text, sl, tl) }.getOrNull()
+        if (!secondary.isNullOrBlank()) return secondary
+        return translateLingvaFallback(text, sl, tl)
+    }
+
+    /**
+     * Independent 3rd free open-source fallback used if both Google free endpoints throttle.
+     */
+    private fun translateLingvaFallback(text: String, sl: String, tl: String): String {
+        val encoded = URLEncoder.encode(text, "UTF-8").replace("+", "%20")
+        val url = URL("https://lingva.ml/api/v1/$sl/$tl/$encoded")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 5000
+            readTimeout = 8000
+            setRequestProperty("User-Agent", "Mozilla/5.0")
+        }
+        val response = try {
+            if (conn.responseCode !in 200..299) throw IllegalStateException("HTTP ${conn.responseCode}")
+            BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
+        } finally {
+            conn.disconnect()
+        }
+        return JSONObject(response).optString("translation", text).trim().ifEmpty { text }
     }
 
     private fun translateGoogleGtx(text: String, sl: String, tl: String): String {

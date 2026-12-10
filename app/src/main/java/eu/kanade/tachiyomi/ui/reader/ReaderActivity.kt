@@ -399,14 +399,41 @@ class ReaderActivity : BaseActivity() {
                         onBatchTranslateChapter = {
                             val curr = state.viewerChapters?.currChapter
                             val pages = curr?.pages
+                            val nextPages = state.viewerChapters?.nextChapter?.pages
                             if (!pages.isNullOrEmpty()) {
                                 pageTranslator.batchTranslateChapter(
                                     pages = pages,
                                     chapterName = curr.chapter.name,
+                                    nextChapterPages = nextPages,
                                     onComplete = {
                                         viewModel.reloadForTranslationChange()
                                         menuToggleToast?.cancel()
-                                        menuToggleToast = toast("Chapter saved offline (${pages.size} pages)")
+                                        val count = pages.size + (nextPages?.size ?: 0)
+                                        menuToggleToast = toast("Saved offline ($count pages)")
+                                    },
+                                )
+                            } else {
+                                menuToggleToast?.cancel()
+                                menuToggleToast = toast("Chapter pages still loading…")
+                            }
+                        },
+                        onExportChapterCbz = {
+                            val curr = state.viewerChapters?.currChapter
+                            val pages = curr?.pages
+                            if (!pages.isNullOrEmpty()) {
+                                pageTranslator.exportTranslatedChapterCbz(
+                                    pages = pages,
+                                    mangaTitle = state.manga?.title.orEmpty(),
+                                    chapterName = curr.chapter.name,
+                                    onComplete = { savedPath ->
+                                        menuToggleToast?.cancel()
+                                        menuToggleToast = toast(
+                                            if (savedPath != null) {
+                                                "Exported to $savedPath"
+                                            } else {
+                                                "Could not export CBZ"
+                                            },
+                                        )
                                     },
                                 )
                             } else {
@@ -416,6 +443,25 @@ class ReaderActivity : BaseActivity() {
                         },
                         onCancelBatchTranslate = {
                             pageTranslator.cancelBatchTranslate()
+                        },
+                        onEditCurrentPageBubbles = {
+                            val pages = state.viewerChapters?.currChapter?.pages
+                            val idx = (state.currentPage - 1).coerceAtLeast(0)
+                            val targetPage = pages?.getOrNull(idx)
+                            if (targetPage != null) {
+                                lifecycleScope.launch {
+                                    val meta = pageTranslator.loadPageMetadata(targetPage)
+                                    if (meta != null && meta.bubbles.isNotEmpty()) {
+                                        bubbleEditorTarget = targetPage to meta
+                                    } else {
+                                        menuToggleToast?.cancel()
+                                        menuToggleToast = toast("No translated bubbles saved on this page yet")
+                                    }
+                                }
+                            }
+                        },
+                        onTestApiKey = { id ->
+                            pageTranslator.testCurrentApiKey(id)
                         },
                         onClearTranslateCache = {
                             pageTranslator.clearCache(includePermanentSaved = true)
@@ -447,7 +493,12 @@ class ReaderActivity : BaseActivity() {
                     )
                 }
                 is ReaderViewModel.Dialog.PageActions -> {
-                    val autoTranslateActive by readerPreferences.autoTranslateEnabled.collectAsState()
+                    val globalTranslate by readerPreferences.autoTranslateEnabled.collectAsState()
+                    val perMangaMode by readerPreferences.autoTranslatePerMangaMode.collectAsState()
+                    val mangaSettingsJson by readerPreferences.autoTranslateMangaSettings.collectAsState()
+                    val mangaId = state.manga?.id ?: dialog.page.chapter.chapter.mangaId
+                    val autoTranslateActive = eu.kanade.tachiyomi.ui.reader.translate.ReaderMangaSettingsStore
+                        .resolveEnabled(perMangaMode, globalTranslate, mangaSettingsJson, mangaId)
                     ReaderPageActionsDialog(
                         onDismissRequest = onDismissRequest,
                         onSetAsCover = viewModel::setAsCover,
@@ -840,7 +891,16 @@ class ReaderActivity : BaseActivity() {
         val verticalNavigatorOnLeft by readerPreferences.verticalNavigatorOnLeft.collectAsState()
         val verticalNavigatorHeight by readerPreferences.verticalNavigatorHeight.collectAsState()
         val autoScroll by readerPreferences.autoScroll.collectAsState()
-        val translateEnabled by readerPreferences.autoTranslateEnabled.collectAsState()
+        val globalTranslateEnabled by readerPreferences.autoTranslateEnabled.collectAsState()
+        val perMangaTranslateMode by readerPreferences.autoTranslatePerMangaMode.collectAsState()
+        val mangaTranslateSettingsJson by readerPreferences.autoTranslateMangaSettings.collectAsState()
+        val currentMangaId = state.manga?.id ?: viewModel.mangaId
+        val translateEnabled = eu.kanade.tachiyomi.ui.reader.translate.ReaderMangaSettingsStore.resolveEnabled(
+            perMangaMode = perMangaTranslateMode,
+            globalEnabled = globalTranslateEnabled,
+            rawJson = mangaTranslateSettingsJson,
+            mangaId = currentMangaId,
+        )
         val peekRawEnabled by pageTranslator.peekRaw.collectAsState()
 
         ReaderAppBars(
@@ -907,11 +967,13 @@ class ReaderActivity : BaseActivity() {
             onClickToggleTranslate = {
                 pageTranslator.resetPeekRaw()
                 val enabled = viewModel.toggleAutoTranslate()
-                val src = TranslateSourceLang.fromCode(readerPreferences.autoTranslateSourceLang.get()).shortBadge
-                val dst = TranslateTargetLang.fromCode(readerPreferences.autoTranslateTargetLang.get()).shortBadge
+                val resolvedCfg = pageTranslator.currentConfig(currentMangaId)
+                val src = resolvedCfg.sourceLang.shortBadge
+                val dst = resolvedCfg.targetLang.shortBadge
+                val scopeLabel = if (readerPreferences.autoTranslatePerMangaMode.get()) " (this series)" else ""
                 menuToggleToast?.cancel()
                 menuToggleToast = toast(
-                    if (enabled) "Auto-Translate ON ($src → $dst)" else "Auto-Translate OFF",
+                    if (enabled) "Auto-Translate ON$scopeLabel ($src → $dst)" else "Auto-Translate OFF$scopeLabel",
                 )
             },
             peekRawEnabled = peekRawEnabled,

@@ -155,6 +155,11 @@ class ReaderPreferences(
 
     val autoTranslateVisionMode: Preference<Boolean> = preferenceStore.getBoolean("mangalens_vision_mode", false)
 
+    val autoTranslatePerMangaMode: Preference<Boolean> = preferenceStore.getBoolean("mangalens_per_manga_mode", true)
+
+    val autoTranslateMangaSettings: Preference<String> =
+        preferenceStore.getString("mangalens_manga_settings_json", "{}")
+
     // endregion
 
     // region Split two-page spread

@@ -133,7 +133,11 @@ object ReaderBubbleMerger {
 
         val joinWithSpace = sourceLang == TranslateSourceLang.KOREAN || sourceLang == TranslateSourceLang.AUTO
         val merged = groups.values
-            .mapNotNull { group -> buildMergedBubble(group, sourceLang, joinWithSpace) }
+            .mapNotNull { group ->
+                val bubble = buildMergedBubble(group, sourceLang, joinWithSpace) ?: return@mapNotNull null
+                if (group.size == 1 && isLikelyArtworkHallucination(bubble.text)) return@mapNotNull null
+                bubble
+            }
             .filter { b -> !filterSfx || !isLikelySfx(b, sourceLang) }
 
         return merged.sortedWith(
@@ -172,6 +176,13 @@ object ReaderBubbleMerger {
             }
             !isRuby
         }
+    }
+
+    private val ARTWORK_HALLUCINATION_REGEX = Regex("^[Il1|0OoTtXxVv+\\-=_/\\\\一二三丨口十人]$")
+
+    private fun isLikelyArtworkHallucination(text: String): Boolean {
+        val t = text.trim()
+        return t.length == 1 && ARTWORK_HALLUCINATION_REGEX.matches(t)
     }
 
     private fun isLikelySfx(bubble: ReaderMergedBubble, sourceLang: TranslateSourceLang): Boolean {

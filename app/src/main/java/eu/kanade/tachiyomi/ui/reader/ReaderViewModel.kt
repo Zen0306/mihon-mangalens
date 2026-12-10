@@ -902,9 +902,27 @@ class ReaderViewModel(
     }
 
     fun toggleAutoTranslate(): Boolean {
-        val enabled = readerPreferences.autoTranslateEnabled.toggle()
+        val perManga = readerPreferences.autoTranslatePerMangaMode.get()
+        val id = state.value.manga?.id ?: mangaId
+        val nextEnabled = if (perManga && id > 0L) {
+            val raw = readerPreferences.autoTranslateMangaSettings.get()
+            val currentlyEnabled = eu.kanade.tachiyomi.ui.reader.translate.ReaderMangaSettingsStore.resolveEnabled(
+                perMangaMode = true,
+                globalEnabled = readerPreferences.autoTranslateEnabled.get(),
+                rawJson = raw,
+                mangaId = id,
+            )
+            val next = !currentlyEnabled
+            val updated = eu.kanade.tachiyomi.ui.reader.translate.ReaderMangaSettingsStore.write(raw, id) {
+                it.copy(enabled = next)
+            }
+            readerPreferences.autoTranslateMangaSettings.set(updated)
+            next
+        } else {
+            readerPreferences.autoTranslateEnabled.toggle()
+        }
         reloadForTranslationChange()
-        return enabled
+        return nextEnabled
     }
 
     fun reloadForTranslationChange() {

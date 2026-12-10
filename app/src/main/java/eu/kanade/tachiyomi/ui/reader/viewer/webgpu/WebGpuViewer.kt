@@ -1280,7 +1280,7 @@ open class WebGpuViewer(
 
     /** Decodes [page] while it downloads; on failure the whole-file decode takes over. */
     private fun startStreamDecode(page: ViewerReaderPage, live: DownloadStream) {
-        if (activity.pageTranslator.isEnabled()) return
+        if (activity.pageTranslator.isEnabledForManga(page.page.chapter.chapter.mangaId)) return
         synchronized(lock) {
             if (!pageInCache(page) || page.isDecoded || page.streamedFrom?.get() === live) return
             page.streamedFrom = WeakReference(live)

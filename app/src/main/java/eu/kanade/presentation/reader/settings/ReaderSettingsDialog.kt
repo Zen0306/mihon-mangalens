@@ -16,6 +16,7 @@ import eu.kanade.presentation.components.TabbedDialog
 import eu.kanade.presentation.components.TabbedDialogPaddings
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderSettingsViewModel
 import eu.kanade.tachiyomi.ui.reader.translate.ChapterTranslateProgress
+import eu.kanade.tachiyomi.ui.reader.translate.ReaderOcrAndTranslator
 import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.i18n.stringResource
 
@@ -28,7 +29,12 @@ fun ReaderSettingsDialog(
     batchTranslateProgress: ChapterTranslateProgress? = null,
     onApplyTranslateChanges: () -> Unit = {},
     onBatchTranslateChapter: () -> Unit = {},
+    onExportChapterCbz: () -> Unit = {},
     onCancelBatchTranslate: () -> Unit = {},
+    onEditCurrentPageBubbles: () -> Unit = {},
+    onTestApiKey: suspend (Long) -> ReaderOcrAndTranslator.ApiKeyTestResult = {
+        ReaderOcrAndTranslator.ApiKeyTestResult(false, "Unavailable", 0L)
+    },
     onClearTranslateCache: () -> Unit = {},
 ) {
     val tabTitles = listOf(
@@ -79,7 +85,14 @@ fun ReaderSettingsDialog(
                             onShowMenus()
                         },
                         onBatchTranslateChapter = onBatchTranslateChapter,
+                        onExportChapterCbz = onExportChapterCbz,
                         onCancelBatchTranslate = onCancelBatchTranslate,
+                        onEditCurrentPageBubbles = {
+                            onDismissRequest()
+                            onShowMenus()
+                            onEditCurrentPageBubbles()
+                        },
+                        onTestApiKey = onTestApiKey,
                         onClearCacheAndReload = {
                             onClearTranslateCache()
                             onDismissRequest()

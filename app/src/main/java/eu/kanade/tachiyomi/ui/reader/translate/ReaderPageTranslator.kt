@@ -1,8 +1,12 @@
 package eu.kanade.tachiyomi.ui.reader.translate
 
+import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.Inject
 import dev.zacsweers.metro.SingleIn
@@ -35,9 +39,12 @@ import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
+import java.io.OutputStream
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 data class ChapterTranslateProgress(
     val chapterName: String,
@@ -66,9 +73,10 @@ data class PageTranslationMetadata(
 
 /**
  * Native Mihon Reader page translator & redrawer injected into ReaderActivity.
+ * - Per-manga auto-translate & source language overrides (raw manga stay ON while English stays OFF)
  * - Intercepts page image buffers/streams before display in Pager, Webtoon, and WebGPU viewers
  * - Supports 1-tap Raw Peek, per-page Bubble Editor instant re-render, and single-page re-translate
- * - Uses permanent offline storage for saved/edited chapters + 80 MB LRU temp cache
+ * - Permanent offline chapter pre-translation (current + next chapter) and .cbz export to Downloads/MihonLens/
  * - Adaptive 3-page lookahead pre-translation with bounded concurrency and live status reporting
  */
 @Inject
@@ -97,14 +105,34 @@ class ReaderPageTranslator(
     private var preloadJob: Job? = null
 
     private val cacheDir: File by lazy {
-        File(context.cacheDir, "mangalens_pages").apply { mkdirs() }
+        File(context.cacheDir, "mangalens_pages").apply { val _ = mkdirs() }
     }
 
     private val savedDir: File by lazy {
-        File(context.filesDir, "mangalens_saved").apply { mkdirs() }
+        File(context.filesDir, "mangalens_saved").apply { val _ = mkdirs() }
     }
 
     fun isEnabled(): Boolean = readerPreferences.autoTranslateEnabled.get() && !_peekRaw.value
+
+    fun isEnabledForManga(mangaId: Long): Boolean {
+        if (_peekRaw.value) return false
+        return ReaderMangaSettingsStore.resolveEnabled(
+            perMangaMode = readerPreferences.autoTranslatePerMangaMode.get(),
+            globalEnabled = readerPreferences.autoTranslateEnabled.get(),
+            rawJson = readerPreferences.autoTranslateMangaSettings.get(),
+            mangaId = mangaId,
+        )
+    }
+
+    fun setEnabledForManga(mangaId: Long, enabled: Boolean) {
+        if (readerPreferences.autoTranslatePerMangaMode.get() && mangaId > 0L) {
+            val raw = readerPreferences.autoTranslateMangaSettings.get()
+            val updated = ReaderMangaSettingsStore.write(raw, mangaId) { it.copy(enabled = enabled) }
+            readerPreferences.autoTranslateMangaSettings.set(updated)
+        } else {
+            readerPreferences.autoTranslateEnabled.set(enabled)
+        }
+    }
 
     fun togglePeekRaw(): Boolean {
         val next = !_peekRaw.value
@@ -116,29 +144,48 @@ class ReaderPageTranslator(
         _peekRaw.value = false
     }
 
-    fun currentConfig(mangaId: Long = 0L): ReaderTranslateConfig = ReaderTranslateConfig(
-        enabled = readerPreferences.autoTranslateEnabled.get(),
-        sourceLang = TranslateSourceLang.fromCode(readerPreferences.autoTranslateSourceLang.get()),
-        targetLang = TranslateTargetLang.fromCode(readerPreferences.autoTranslateTargetLang.get()),
-        engine = TranslateEngine.fromId(readerPreferences.autoTranslateEngine.get()),
-        fontStyle = TranslateFontStyle.fromId(readerPreferences.autoTranslateFontStyle.get()),
-        filterFurigana = readerPreferences.autoTranslateFilterFurigana.get(),
-        filterSfx = readerPreferences.autoTranslateFilterSfx.get(),
-        smallTextBoost = readerPreferences.autoTranslateSmallTextBoost.get(),
-        allCaps = readerPreferences.autoTranslateAllCaps.get(),
-        fontScalePercent = readerPreferences.autoTranslateFontScale.get(),
-        apiKey = readerPreferences.autoTranslateApiKey.get(),
-        apiModel = readerPreferences.autoTranslateApiModel.get(),
-        apiBaseUrl = readerPreferences.autoTranslateApiBaseUrl.get(),
-        glossary = readerPreferences.autoTranslateGlossary.get(),
-        mangaGlossary = ReaderGlossaryProcessor.readMangaGlossary(
-            readerPreferences.autoTranslateMangaGlossaries.get(),
-            mangaId,
-        ),
-        honorificMode = TranslateHonorificMode.fromId(readerPreferences.autoTranslateHonorifics.get()),
-        visionMode = readerPreferences.autoTranslateVisionMode.get(),
-        mangaId = mangaId,
-    )
+    fun currentConfig(mangaId: Long = 0L): ReaderTranslateConfig {
+        val perMangaMode = readerPreferences.autoTranslatePerMangaMode.get()
+        val mangaSettingsJson = readerPreferences.autoTranslateMangaSettings.get()
+        val enabled = ReaderMangaSettingsStore.resolveEnabled(
+            perMangaMode = perMangaMode,
+            globalEnabled = readerPreferences.autoTranslateEnabled.get(),
+            rawJson = mangaSettingsJson,
+            mangaId = mangaId,
+        )
+        val sourceLang = ReaderMangaSettingsStore.resolveSourceLang(
+            perMangaMode = perMangaMode,
+            globalSourceCode = readerPreferences.autoTranslateSourceLang.get(),
+            rawJson = mangaSettingsJson,
+            mangaId = mangaId,
+        )
+        return ReaderTranslateConfig(
+            enabled = enabled,
+            sourceLang = sourceLang,
+            targetLang = TranslateTargetLang.fromCode(readerPreferences.autoTranslateTargetLang.get()),
+            engine = TranslateEngine.fromId(readerPreferences.autoTranslateEngine.get()),
+            fontStyle = TranslateFontStyle.fromId(readerPreferences.autoTranslateFontStyle.get()),
+            filterFurigana = readerPreferences.autoTranslateFilterFurigana.get(),
+            filterSfx = readerPreferences.autoTranslateFilterSfx.get(),
+            smallTextBoost = readerPreferences.autoTranslateSmallTextBoost.get(),
+            allCaps = readerPreferences.autoTranslateAllCaps.get(),
+            fontScalePercent = readerPreferences.autoTranslateFontScale.get(),
+            apiKey = readerPreferences.autoTranslateApiKey.get(),
+            apiModel = readerPreferences.autoTranslateApiModel.get(),
+            apiBaseUrl = readerPreferences.autoTranslateApiBaseUrl.get(),
+            glossary = readerPreferences.autoTranslateGlossary.get(),
+            mangaGlossary = ReaderGlossaryProcessor.readMangaGlossary(
+                readerPreferences.autoTranslateMangaGlossaries.get(),
+                mangaId,
+            ),
+            honorificMode = TranslateHonorificMode.fromId(readerPreferences.autoTranslateHonorifics.get()),
+            visionMode = readerPreferences.autoTranslateVisionMode.get(),
+            mangaId = mangaId,
+        )
+    }
+
+    suspend fun testCurrentApiKey(mangaId: Long): ReaderOcrAndTranslator.ApiKeyTestResult =
+        engine.testApiKey(currentConfig(mangaId))
 
     /**
      * Used by PagerPageHolder & WebtoonPageHolder.
@@ -339,60 +386,30 @@ class ReaderPageTranslator(
     }
 
     /**
-     * Batch-translates every page in the current chapter and stores the redrawn pages in permanent
-     * offline storage (immune to the 80 MB temporary LRU eviction).
+     * Batch-translates every page in the current chapter (and optionally the next chapter too)
+     * and stores the redrawn pages in permanent offline storage.
      */
     fun batchTranslateChapter(
         pages: List<ReaderPage>,
         chapterName: String,
+        nextChapterPages: List<ReaderPage>? = null,
         onComplete: () -> Unit = {},
     ) {
-        if (pages.isEmpty()) return
+        val allPages = if (!nextChapterPages.isNullOrEmpty()) pages + nextChapterPages else pages
+        if (allPages.isEmpty()) return
         batchJob?.cancel()
-        val mangaId = runCatching { pages.first().chapter.chapter.mangaId }.getOrDefault(0L)
+        val mangaId = runCatching { allPages.first().chapter.chapter.mangaId }.getOrDefault(0L)
+        setEnabledForManga(mangaId, true)
         val config = currentConfig(mangaId).copy(enabled = true)
-        if (!readerPreferences.autoTranslateEnabled.get()) {
-            readerPreferences.autoTranslateEnabled.set(true)
-        }
         resetPeekRaw()
 
         batchJob = preloadScope.launch {
-            val total = pages.size
+            val total = allPages.size
             _batchProgress.value = ChapterTranslateProgress(chapterName, 0, total, isRunning = true)
             var done = 0
             try {
-                for (page in pages) {
-                    val key = pageCacheKey(page, config)
-                    val savedImg = savedFile(key)
-                    if (!savedImg.exists() || savedImg.length() == 0L) {
-                        val existingTemp = cacheFile(key)
-                        if (existingTemp.exists() && existingTemp.length() > 0L) {
-                            withContext(Dispatchers.IO) {
-                                val _ = existingTemp.copyTo(savedImg, overwrite = true)
-                                val tempMeta = cacheMetaFile(key)
-                                if (tempMeta.exists()) {
-                                    val _ = tempMeta.copyTo(savedMetaFile(key), overwrite = true)
-                                }
-                            }
-                        } else {
-                            if (page.status != Page.State.Ready) {
-                                page.chapter.pageLoader?.loadPage(page)
-                                val _ = withTimeoutOrNull(15_000L) {
-                                    page.statusFlow.first { it == Page.State.Ready || it is Page.State.Error }
-                                }
-                            }
-                            val streamFn = page.stream
-                            if (page.status == Page.State.Ready && streamFn != null) {
-                                val _ = runCatching {
-                                    val bytes = withContext(Dispatchers.IO) { streamFn().use { it.readBytes() } }
-                                    val probe = Buffer().write(bytes)
-                                    if (!ImageUtil.isAnimatedAndSupported(probe)) {
-                                        val _ = getOrTranslate(key, page.index, bytes, config, permanent = true)
-                                    }
-                                }
-                            }
-                        }
-                    }
+                for (page in allPages) {
+                    val _ = ensurePageTranslatedPermanently(page, config)
                     done++
                     _batchProgress.value = ChapterTranslateProgress(chapterName, done, total, isRunning = true)
                 }
@@ -402,6 +419,152 @@ class ReaderPageTranslator(
             }
         }
     }
+
+    /**
+     * Translates any remaining pages of the chapter and exports a clean .cbz archive directly to
+     * Android's Downloads/MihonLens/<MangaTitle>/<ChapterName>.cbz (readable in any comic app or Local source).
+     */
+    fun exportTranslatedChapterCbz(
+        pages: List<ReaderPage>,
+        mangaTitle: String,
+        chapterName: String,
+        onComplete: (String?) -> Unit,
+    ) {
+        if (pages.isEmpty()) {
+            onComplete(null)
+            return
+        }
+        batchJob?.cancel()
+        val mangaId = runCatching { pages.first().chapter.chapter.mangaId }.getOrDefault(0L)
+        val config = currentConfig(mangaId).copy(enabled = true)
+
+        batchJob = preloadScope.launch {
+            val total = pages.size
+            _batchProgress.value = ChapterTranslateProgress("Export CBZ · $chapterName", 0, total, isRunning = true)
+            var done = 0
+            var savedLabel: String? = null
+            try {
+                val pageFiles = ArrayList<Pair<String, ByteArray>>(total)
+                for (page in pages) {
+                    val translatedFile = ensurePageTranslatedPermanently(page, config)
+                    val bytes = if (translatedFile != null && translatedFile.exists()) {
+                        withContext(Dispatchers.IO) { translatedFile.readBytes() }
+                    } else {
+                        val streamFn = page.stream
+                        if (page.status == Page.State.Ready && streamFn != null) {
+                            withContext(Dispatchers.IO) {
+                                runCatching { streamFn().use { it.readBytes() } }.getOrNull()
+                            }
+                        } else {
+                            null
+                        }
+                    }
+                    if (bytes != null && bytes.isNotEmpty()) {
+                        val name = "%03d.jpg".format(page.index + 1)
+                        pageFiles.add(name to bytes)
+                    }
+                    done++
+                    _batchProgress.value =
+                        ChapterTranslateProgress("Export CBZ · $chapterName", done, total, isRunning = true)
+                }
+
+                if (pageFiles.isNotEmpty()) {
+                    savedLabel = withContext(Dispatchers.IO) {
+                        writeCbzToDownloads(mangaTitle, chapterName, pageFiles)
+                    }
+                }
+            } catch (e: Throwable) {
+                logcat(LogPriority.WARN, e) { "MangaLens CBZ export failed" }
+            } finally {
+                _batchProgress.value =
+                    ChapterTranslateProgress("Export CBZ · $chapterName", done, total, isRunning = false)
+                withContext(Dispatchers.Main) { onComplete(savedLabel) }
+            }
+        }
+    }
+
+    private suspend fun ensurePageTranslatedPermanently(
+        page: ReaderPage,
+        config: ReaderTranslateConfig,
+    ): File? {
+        val key = pageCacheKey(page, config)
+        val savedImg = savedFile(key)
+        if (savedImg.exists() && savedImg.length() > 0L) return savedImg
+
+        val existingTemp = cacheFile(key)
+        if (existingTemp.exists() && existingTemp.length() > 0L) {
+            withContext(Dispatchers.IO) {
+                val _ = existingTemp.copyTo(savedImg, overwrite = true)
+                val tempMeta = cacheMetaFile(key)
+                if (tempMeta.exists()) {
+                    val _ = tempMeta.copyTo(savedMetaFile(key), overwrite = true)
+                }
+            }
+            return savedImg
+        }
+
+        if (page.status != Page.State.Ready) {
+            page.chapter.pageLoader?.loadPage(page)
+            val _ = withTimeoutOrNull(15_000L) {
+                page.statusFlow.first { it == Page.State.Ready || it is Page.State.Error }
+            }
+        }
+        val streamFn = page.stream ?: return null
+        if (page.status != Page.State.Ready) return null
+
+        return runCatching {
+            val bytes = withContext(Dispatchers.IO) { streamFn().use { it.readBytes() } }
+            val probe = Buffer().write(bytes)
+            if (ImageUtil.isAnimatedAndSupported(probe)) return@runCatching null
+            getOrTranslate(key, page.index, bytes, config, permanent = true)
+        }.getOrNull()
+    }
+
+    private fun writeCbzToDownloads(
+        mangaTitle: String,
+        chapterName: String,
+        pages: List<Pair<String, ByteArray>>,
+    ): String? {
+        val safeManga = sanitizeFilename(mangaTitle.ifBlank { "Manga" })
+        val safeChapter = sanitizeFilename(chapterName.ifBlank { "Chapter" })
+        val fileName = "$safeChapter [Translated].cbz"
+
+        fun writeZip(out: OutputStream) {
+            ZipOutputStream(out).use { zos ->
+                for ((entryName, bytes) in pages) {
+                    zos.putNextEntry(ZipEntry(entryName))
+                    zos.write(bytes)
+                    zos.closeEntry()
+                }
+            }
+        }
+
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val relPath = "${Environment.DIRECTORY_DOWNLOADS}/MihonLens/$safeManga"
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                put(MediaStore.Downloads.MIME_TYPE, "application/vnd.comicbook+zip")
+                put(MediaStore.Downloads.RELATIVE_PATH, relPath)
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val resolver = context.contentResolver
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return null
+            resolver.openOutputStream(uri)?.use { writeZip(it) } ?: return null
+            values.clear()
+            values.put(MediaStore.Downloads.IS_PENDING, 0)
+            val _ = resolver.update(uri, values, null, null)
+            "Downloads/MihonLens/$safeManga/$fileName"
+        } else {
+            val baseDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir
+            val targetDir = File(baseDir, "MihonLens/$safeManga").apply { val _ = mkdirs() }
+            val outFile = File(targetDir, fileName)
+            FileOutputStream(outFile).use { writeZip(it) }
+            outFile.absolutePath
+        }
+    }
+
+    private fun sanitizeFilename(raw: String): String =
+        raw.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().take(60).ifEmpty { "Chapter" }
 
     fun cancelBatchTranslate() {
         batchJob?.cancel()
