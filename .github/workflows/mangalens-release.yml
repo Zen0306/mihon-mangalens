@@ -29,7 +29,7 @@ jobs:
         run: ./gradlew spotlessCheck testDebugUnitTest --no-daemon
 
       - name: Build Mihon Lens APKs
-        run: ./gradlew assembleRelease -Pdist=ci --no-daemon
+        run: ./gradlew assembleRelease -Pdist=ci -Pinclude-telemetry=false -Penable-updater=false --no-daemon
 
       - name: Prepare Release APKs
         env:
