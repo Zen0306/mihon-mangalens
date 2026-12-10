@@ -335,14 +335,41 @@ class ReaderActivity : BaseActivity() {
             val onDismissRequest = viewModel::closeDialog
             when (val dialog = state.dialog) {
                 is ReaderViewModel.Dialog.Settings -> {
+                    val batchProgress by pageTranslator.batchProgress.collectAsState()
                     ReaderSettingsDialog(
                         onDismissRequest = onDismissRequest,
                         onShowMenus = { setMenuVisibility(true) },
                         onHideMenus = { setMenuVisibility(false) },
                         viewModel = settingsViewModel,
-                        onApplyTranslateChanges = viewModel::reloadForTranslationChange,
+                        batchTranslateProgress = batchProgress,
+                        onApplyTranslateChanges = {
+                            pageTranslator.resetPeekRaw()
+                            viewModel.reloadForTranslationChange()
+                        },
+                        onBatchTranslateChapter = {
+                            val curr = state.viewerChapters?.currChapter
+                            val pages = curr?.pages
+                            if (!pages.isNullOrEmpty()) {
+                                pageTranslator.batchTranslateChapter(
+                                    pages = pages,
+                                    chapterName = curr.chapter.name,
+                                    onComplete = {
+                                        viewModel.reloadForTranslationChange()
+                                        menuToggleToast?.cancel()
+                                        menuToggleToast = toast("Chapter saved offline (${pages.size} pages)")
+                                    },
+                                )
+                            } else {
+                                menuToggleToast?.cancel()
+                                menuToggleToast = toast("Chapter pages still loading…")
+                            }
+                        },
+                        onCancelBatchTranslate = {
+                            pageTranslator.cancelBatchTranslate()
+                        },
                         onClearTranslateCache = {
-                            pageTranslator.clearCache()
+                            pageTranslator.clearCache(includePermanentSaved = true)
+                            pageTranslator.resetPeekRaw()
                             viewModel.reloadForTranslationChange()
                         },
                     )
@@ -462,6 +489,9 @@ class ReaderActivity : BaseActivity() {
      */
     override fun onDestroy() {
         super.onDestroy()
+        if (::pageTranslator.isInitialized) {
+            pageTranslator.resetPeekRaw()
+        }
         viewer?.destroy()
         menuToggleToast?.cancel()
         readingModeToast?.cancel()
@@ -699,6 +729,7 @@ class ReaderActivity : BaseActivity() {
         val verticalNavigatorHeight by readerPreferences.verticalNavigatorHeight.collectAsState()
         val autoScroll by readerPreferences.autoScroll.collectAsState()
         val translateEnabled by readerPreferences.autoTranslateEnabled.collectAsState()
+        val peekRawEnabled by pageTranslator.peekRaw.collectAsState()
 
         ReaderAppBars(
             visible = state.menuVisible,
@@ -762,6 +793,7 @@ class ReaderActivity : BaseActivity() {
             },
             translateEnabled = translateEnabled,
             onClickToggleTranslate = {
+                pageTranslator.resetPeekRaw()
                 val enabled = viewModel.toggleAutoTranslate()
                 val src = TranslateSourceLang.fromCode(readerPreferences.autoTranslateSourceLang.get()).shortBadge
                 val dst = TranslateTargetLang.fromCode(readerPreferences.autoTranslateTargetLang.get()).shortBadge
@@ -769,6 +801,13 @@ class ReaderActivity : BaseActivity() {
                 menuToggleToast = toast(
                     if (enabled) "Auto-Translate ON ($src → $dst)" else "Auto-Translate OFF",
                 )
+            },
+            peekRawEnabled = peekRawEnabled,
+            onClickTogglePeekRaw = {
+                val peeking = pageTranslator.togglePeekRaw()
+                viewModel.reloadForTranslationChange()
+                menuToggleToast?.cancel()
+                menuToggleToast = toast(if (peeking) "Showing original raw page" else "Showing translated page")
             },
             onClickSettings = viewModel::openSettingsDialog,
         )

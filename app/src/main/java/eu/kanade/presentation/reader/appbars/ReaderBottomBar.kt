@@ -19,6 +19,8 @@ import mihon.icons.custommaterialsymbols.rounded.CropOff
 import mihon.icons.materialsymbols.MaterialSymbols
 import mihon.icons.materialsymbols.rounded.Crop
 import mihon.icons.materialsymbols.rounded.Settings
+import mihon.icons.materialsymbols.roundedfilled.Visibility
+import mihon.icons.materialsymbols.roundedfilled.VisibilityOff
 import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.i18n.stringResource
 
@@ -32,6 +34,8 @@ fun ReaderBottomBar(
     onClickCropBorder: () -> Unit,
     translateEnabled: Boolean,
     onClickToggleTranslate: () -> Unit,
+    peekRawEnabled: Boolean,
+    onClickTogglePeekRaw: () -> Unit,
     onClickSettings: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -66,8 +70,26 @@ fun ReaderBottomBar(
             Icon(
                 painter = painterResource(R.drawable.ic_mangalens_translate),
                 contentDescription = "Auto-translate pages",
-                tint = if (translateEnabled) MaterialTheme.colorScheme.primary else LocalContentColor.current,
+                tint = if (translateEnabled && !peekRawEnabled) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    LocalContentColor.current
+                },
             )
+        }
+
+        if (translateEnabled) {
+            IconButton(onClick = onClickTogglePeekRaw) {
+                Icon(
+                    imageVector = if (peekRawEnabled) {
+                        MaterialSymbols.RoundedFilled.VisibilityOff
+                    } else {
+                        MaterialSymbols.RoundedFilled.Visibility
+                    },
+                    contentDescription = if (peekRawEnabled) "Show translated page" else "Peek original raw page",
+                    tint = if (peekRawEnabled) MaterialTheme.colorScheme.tertiary else LocalContentColor.current,
+                )
+            }
         }
 
         IconButton(onClick = onClickSettings) {

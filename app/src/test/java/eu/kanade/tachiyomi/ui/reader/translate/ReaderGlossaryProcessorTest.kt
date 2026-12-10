@@ -1,0 +1,59 @@
+package eu.kanade.tachiyomi.ui.reader.translate
+
+import io.kotest.matchers.collections.shouldHaveSize
+import io.kotest.matchers.shouldBe
+import org.junit.jupiter.api.Test
+
+class ReaderGlossaryProcessorTest {
+
+    @Test
+    fun `merges global and per-manga glossaries with series priority and longest-first order`() {
+        val entries = ReaderGlossaryProcessor.parseEntries(
+            globalGlossary = "先輩=Senpai, 五条=Gojo",
+            mangaGlossary = "五条悟=Satoru Gojo\n五条=Mr. Gojo",
+        )
+
+        entries shouldHaveSize 3
+        entries[0].source shouldBe "五条悟"
+        entries[0].target shouldBe "Satoru Gojo"
+        entries.first { it.source == "五条" }.target shouldBe "Mr. Gojo"
+    }
+
+    @Test
+    fun `locks glossary terms with sentinel tokens and restores tolerating case and spaces`() {
+        val entries = ReaderGlossaryProcessor.parseEntries(
+            globalGlossary = "",
+            mangaGlossary = "五条悟=Satoru Gojo, 領域展開=Domain Expansion",
+        )
+        val locked = ReaderGlossaryProcessor.lockTerms(
+            listOf("五条悟の領域展開だ！"),
+            entries,
+        )
+
+        locked.texts.single().contains("五条悟") shouldBe false
+        locked.texts.single().contains("領域展開") shouldBe false
+
+        val gojoId = locked.tokens.entries.first { it.value == "Satoru Gojo" }.key
+        val domainId = locked.tokens.entries.first { it.value == "Domain Expansion" }.key
+
+        // Simulate Free Online lowercasing and adding spaces around sentinel tokens
+        val simulatedMtOutput = listOf("It's zxq $gojoId k's Zxq${domainId}k !")
+        val restored = ReaderGlossaryProcessor.restoreTerms(simulatedMtOutput, locked, entries)
+
+        restored shouldBe listOf("It's Satoru Gojo's Domain Expansion!")
+    }
+
+    @Test
+    fun `persists and removes per-manga glossaries cleanly in JSON`() {
+        val afterFirst = ReaderGlossaryProcessor.writeMangaGlossary("{}", 101L, "ルフィ=Luffy")
+        val afterSecond = ReaderGlossaryProcessor.writeMangaGlossary(afterFirst, 202L, "炭治郎=Tanjiro")
+
+        ReaderGlossaryProcessor.readMangaGlossary(afterSecond, 101L) shouldBe "ルフィ=Luffy"
+        ReaderGlossaryProcessor.readMangaGlossary(afterSecond, 202L) shouldBe "炭治郎=Tanjiro"
+        ReaderGlossaryProcessor.readMangaGlossary(afterSecond, 999L) shouldBe ""
+
+        val afterClear = ReaderGlossaryProcessor.writeMangaGlossary(afterSecond, 101L, "   ")
+        ReaderGlossaryProcessor.readMangaGlossary(afterClear, 101L) shouldBe ""
+        ReaderGlossaryProcessor.readMangaGlossary(afterClear, 202L) shouldBe "炭治郎=Tanjiro"
+    }
+}

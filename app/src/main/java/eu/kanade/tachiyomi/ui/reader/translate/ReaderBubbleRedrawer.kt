@@ -16,23 +16,40 @@ import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
- * Flood-fill speech-bubble locator, pixel-accurate bubble cleaner, edge-propagating
- * artwork inpainter, and balanced comic typesetter running directly inside Mihon's reader.
+ * Flood-fill speech-bubble locator, pixel-accurate bubble cleaner, directional distance-weighted
+ * artwork inpainter, and oval/emotion-aware balanced comic typesetter running inside Mihon's reader.
  */
 object ReaderBubbleRedrawer {
+
+    enum class BubbleShape {
+        OVAL,
+        RECTANGLE,
+        ARTWORK,
+    }
+
+    private enum class TextTone {
+        NORMAL,
+        SHOUT,
+        THOUGHT,
+    }
 
     data class LocatedBubble(
         val ocrRect: Rect,
         val bubbleBounds: Rect,
         val safeTextRect: Rect,
-        val isEnclosedBubble: Boolean,
+        val shape: BubbleShape,
         val fillColor: Int,
         val textColor: Int,
         val isDarkBubble: Boolean,
         val translatedText: String,
-    )
+        val rowLeftFrac: FloatArray? = null,
+        val rowRightFrac: FloatArray? = null,
+    ) {
+        val isEnclosedBubble: Boolean get() = shape != BubbleShape.ARTWORK
+    }
 
     fun redrawPage(
         context: Context,
@@ -103,7 +120,7 @@ object ReaderBubbleRedrawer {
                 ocrRect = clamped,
                 bubbleBounds = clamped,
                 safeTextRect = clamped,
-                isEnclosedBubble = false,
+                shape = BubbleShape.ARTWORK,
                 fillColor = if (dark) Color.rgb(22, 23, 28) else Color.rgb(252, 252, 250),
                 textColor = if (dark) Color.rgb(245, 246, 250) else Color.rgb(18, 18, 22),
                 isDarkBubble = dark,
@@ -205,7 +222,7 @@ object ReaderBubbleRedrawer {
                 ocrRect = clamped,
                 bubbleBounds = clamped,
                 safeTextRect = clamped,
-                isEnclosedBubble = false,
+                shape = BubbleShape.ARTWORK,
                 fillColor = bg.color,
                 textColor = if (isDark) Color.rgb(245, 246, 250) else Color.rgb(18, 18, 22),
                 isDarkBubble = isDark,
@@ -219,21 +236,30 @@ object ReaderBubbleRedrawer {
             (roi.left + (maxGx + 1) * step).coerceIn(1, bw),
             (roi.top + (maxGy + 1) * step).coerceIn(1, bh),
         )
-        val safe = computeSafeRect(visited, gw, minGx, minGy, maxGx, maxGy, roi, step, clamped)
+        val contour = analyzeBubbleContour(visited, gw, minGx, minGy, maxGx, maxGy, roi, step, clamped)
 
         return LocatedBubble(
             ocrRect = clamped,
             bubbleBounds = bounds,
-            safeTextRect = safe,
-            isEnclosedBubble = true,
+            safeTextRect = contour.safeRect,
+            shape = contour.shape,
             fillColor = bg.color,
             textColor = if (isDark) Color.rgb(245, 246, 250) else Color.rgb(18, 18, 22),
             isDarkBubble = isDark,
             translatedText = translatedText,
+            rowLeftFrac = contour.leftFrac,
+            rowRightFrac = contour.rightFrac,
         )
     }
 
-    private fun computeSafeRect(
+    private data class ContourAnalysis(
+        val safeRect: Rect,
+        val shape: BubbleShape,
+        val leftFrac: FloatArray?,
+        val rightFrac: FloatArray?,
+    )
+
+    private fun analyzeBubbleContour(
         visited: BooleanArray,
         gw: Int,
         minGx: Int,
@@ -243,14 +269,51 @@ object ReaderBubbleRedrawer {
         roi: Rect,
         step: Int,
         fallback: Rect,
-    ): Rect {
+    ): ContourAnalysis {
         val spanW = maxGx - minGx + 1
         val spanH = maxGy - minGy + 1
-        if (spanW < 4 || spanH < 4) return fallback
+        if (spanW < 6 || spanH < 6) {
+            return ContourAnalysis(fallback, BubbleShape.RECTANGLE, null, null)
+        }
+
+        // Sample 16 horizontal bands across the bubble height for shape classification & oval indents
+        val bands = 16
+        val leftFrac = FloatArray(bands)
+        val rightFrac = FloatArray(bands)
+        val bandWidths = FloatArray(bands)
+
+        for (b in 0 until bands) {
+            val yFrac = (b + 0.5f) / bands
+            val gy = (minGy + (yFrac * (spanH - 1)).roundToInt()).coerceIn(minGy, maxGy)
+            var rl = -1
+            var rr = -1
+            val rowBase = gy * gw
+            for (gx in minGx..maxGx) {
+                if (visited[rowBase + gx]) {
+                    if (rl == -1) rl = gx
+                    rr = gx
+                }
+            }
+            if (rl != -1 && rr > rl) {
+                leftFrac[b] = ((rl - minGx).toFloat() / spanW).coerceIn(0f, 0.42f)
+                rightFrac[b] = ((maxGx - rr).toFloat() / spanW).coerceIn(0f, 0.42f)
+                bandWidths[b] = (rr - rl + 1).toFloat() / spanW
+            } else {
+                leftFrac[b] = 0.2f
+                rightFrac[b] = 0.2f
+                bandWidths[b] = 0.6f
+            }
+        }
+
+        // Rectangular narration boxes have nearly constant width near the top, middle, and bottom
+        val topW = (bandWidths[1] + bandWidths[2]) / 2f
+        val midW = (bandWidths[7] + bandWidths[8]) / 2f
+        val botW = (bandWidths[13] + bandWidths[14]) / 2f
+        val isRectangularBox = midW > 0.7f && min(topW, botW) / midW.coerceAtLeast(0.01f) >= 0.88f
 
         var inL = minGx
         var inR = maxGx
-        for (gy in (minGy + (spanH * 0.25f).toInt())..(maxGy - (spanH * 0.25f).toInt())) {
+        for (gy in (minGy + (spanH * 0.22f).toInt())..(maxGy - (spanH * 0.22f).toInt())) {
             var rl = -1
             var rr = -1
             for (gx in minGx..maxGx) {
@@ -283,29 +346,45 @@ object ReaderBubbleRedrawer {
         }
 
         if (inR - inL < spanW * 0.35f) {
-            inL = minGx + (spanW * 0.14f).toInt()
-            inR = maxGx - (spanW * 0.14f).toInt()
+            inL = minGx + (spanW * 0.10f).toInt()
+            inR = maxGx - (spanW * 0.10f).toInt()
         }
         if (inB - inT < spanH * 0.35f) {
-            inT = minGy + (spanH * 0.14f).toInt()
-            inB = maxGy - (spanH * 0.14f).toInt()
+            inT = minGy + (spanH * 0.10f).toInt()
+            inB = maxGy - (spanH * 0.10f).toInt()
         }
 
-        val padX = max(2, ((inR - inL) * step * 0.06f).toInt())
-        val padY = max(2, ((inB - inT) * step * 0.06f).toInt())
-        val cand = Rect(
-            roi.left + inL * step + padX,
-            roi.top + inT * step + padY,
-            roi.left + (inR + 1) * step - padX,
-            roi.top + (inB + 1) * step - padY,
-        )
-        return if (cand.width() >= max(24, (fallback.width() * 0.65f).toInt()) &&
-            cand.height() >= max(20, (fallback.height() * 0.55f).toInt())
-        ) {
-            cand
+        // For oval bubbles we use the wider middle-chord box and let StaticLayout.setIndents tuck top/bottom lines
+        val padX = max(3, ((inR - inL) * step * (if (isRectangularBox) 0.05f else 0.04f)).toInt())
+        val padY = max(3, ((inB - inT) * step * 0.05f).toInt())
+        val cand = if (isRectangularBox) {
+            Rect(
+                roi.left + inL * step + padX,
+                roi.top + inT * step + padY,
+                roi.left + (inR + 1) * step - padX,
+                roi.top + (inB + 1) * step - padY,
+            )
         } else {
-            fallback
+            val ovalPadX = max(4, (spanW * step * 0.06f).toInt())
+            val ovalPadY = max(4, (spanH * step * 0.07f).toInt())
+            Rect(
+                roi.left + minGx * step + ovalPadX,
+                roi.top + minGy * step + ovalPadY,
+                roi.left + (maxGx + 1) * step - ovalPadX,
+                roi.top + (maxGy + 1) * step - ovalPadY,
+            )
         }
+
+        val valid = cand.width() >= max(24, (fallback.width() * 0.65f).toInt()) &&
+            cand.height() >= max(20, (fallback.height() * 0.55f).toInt())
+        val safe = if (valid) cand else fallback
+
+        return ContourAnalysis(
+            safeRect = safe,
+            shape = if (isRectangularBox) BubbleShape.RECTANGLE else BubbleShape.OVAL,
+            leftFrac = if (isRectangularBox || !valid) null else leftFrac,
+            rightFrac = if (isRectangularBox || !valid) null else rightFrac,
+        )
     }
 
     private fun cleanEnclosedBubble(pixels: IntArray, imgW: Int, imgH: Int, item: LocatedBubble) {
@@ -393,8 +472,12 @@ object ReaderBubbleRedrawer {
         }
     }
 
+    /**
+     * Directional distance-weighted diffusion inpainting for text sitting directly on artwork.
+     * Cardinal neighbors get 2x weight vs diagonal neighbors to better preserve gradients and lines.
+     */
     private fun inpaintArtworkText(pixels: IntArray, imgW: Int, imgH: Int, item: LocatedBubble) {
-        val pad = 6
+        val pad = 7
         val roi = Rect(
             (item.ocrRect.left - pad).coerceAtLeast(0),
             (item.ocrRect.top - pad).coerceAtLeast(0),
@@ -432,7 +515,7 @@ object ReaderBubbleRedrawer {
         for (ry in iT..iB) {
             for (rx in iL..iR) {
                 val l = luma(work[ry * rw + rx])
-                val isInk = if (avgBg >= 128) l < avgBg - 36 else l > avgBg + 36
+                val isInk = if (avgBg >= 128) l < avgBg - 34 else l > avgBg + 34
                 if (isInk) {
                     rawMask[ry * rw + rx] = true
                     found++
@@ -461,7 +544,7 @@ object ReaderBubbleRedrawer {
         val nextKnown = BooleanArray(rw * rh)
         val nextWork = work.clone()
 
-        for (pass in 0 until 20) {
+        for (pass in 0 until 24) {
             var remaining = 0
             System.arraycopy(known, 0, nextKnown, 0, known.size)
             System.arraycopy(work, 0, nextWork, 0, work.size)
@@ -474,23 +557,24 @@ object ReaderBubbleRedrawer {
                     var rS = 0
                     var gS = 0
                     var bS = 0
-                    var c = 0
+                    var wSum = 0
                     for (dy in -1..1) {
                         val nRow = (ry + dy) * rw
                         for (dx in -1..1) {
                             if (dx == 0 && dy == 0) continue
                             val nIdx = nRow + rx + dx
                             if (known[nIdx]) {
+                                val wt = if (dx == 0 || dy == 0) 2 else 1
                                 val px = work[nIdx]
-                                rS += Color.red(px)
-                                gS += Color.green(px)
-                                bS += Color.blue(px)
-                                c++
+                                rS += Color.red(px) * wt
+                                gS += Color.green(px) * wt
+                                bS += Color.blue(px) * wt
+                                wSum += wt
                             }
                         }
                     }
-                    if (c > 0) {
-                        nextWork[idx] = Color.rgb(rS / c, gS / c, bS / c)
+                    if (wSum > 0) {
+                        nextWork[idx] = Color.rgb(rS / wSum, gS / wSum, bS / wSum)
                         nextKnown[idx] = true
                     }
                 }
@@ -505,6 +589,21 @@ object ReaderBubbleRedrawer {
         }
     }
 
+    private fun detectTone(text: String): TextTone {
+        val trimmed = text.trim()
+        if ((trimmed.startsWith("(") && trimmed.endsWith(")")) ||
+            trimmed.startsWith("...") ||
+            trimmed.startsWith("…")
+        ) {
+            return TextTone.THOUGHT
+        }
+        val exclamations = trimmed.count { it == '!' || it == '！' }
+        if (exclamations >= 2 || (exclamations == 1 && trimmed.length <= 28)) {
+            return TextTone.SHOUT
+        }
+        return TextTone.NORMAL
+    }
+
     private fun typesetBubble(
         canvas: Canvas,
         imgW: Int,
@@ -514,6 +613,7 @@ object ReaderBubbleRedrawer {
         allCaps: Boolean,
         scale: Float,
     ) {
+        val tone = detectTone(item.translatedText)
         val text = if (allCaps) item.translatedText.uppercase(Locale.getDefault()) else item.translatedText
         if (text.isEmpty()) return
 
@@ -524,17 +624,24 @@ object ReaderBubbleRedrawer {
             targetRect.right = (targetRect.right + extra).coerceAtMost(imgW - 8)
         }
 
-        val padH = max(4, (targetRect.width() * 0.05f).toInt())
-        val padV = max(4, (targetRect.height() * 0.05f).toInt())
+        val padH = max(4, (targetRect.width() * 0.045f).toInt())
+        val padV = max(4, (targetRect.height() * 0.045f).toInt())
         val availW = max(20, targetRect.width() - padH * 2)
         val availH = max(20, targetRect.height() - padV * 2)
 
+        val toneBoost = when (tone) {
+            TextTone.SHOUT -> 1.08f
+            TextTone.THOUGHT -> 0.94f
+            TextTone.NORMAL -> 1.0f
+        }
         val baseUnit = max(14f, min(imgW, imgH) / 56f)
         val minPx = max(11f, baseUnit * 0.65f * scale)
-        val maxPx = max(minPx + 4f, baseUnit * 2.2f * scale)
+        val maxPx = max(minPx + 4f, baseUnit * 2.25f * scale * toneBoost)
 
         val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             this.typeface = typeface
+            if (tone == TextTone.SHOUT) isFakeBoldText = true
+            if (tone == TextTone.THOUGHT) textSkewX = -0.16f
             color = if (!item.isEnclosedBubble) {
                 if (item.isDarkBubble) Color.WHITE else Color.rgb(18, 18, 22)
             } else {
@@ -542,13 +649,19 @@ object ReaderBubbleRedrawer {
             }
         }
 
+        val useOvalIndents = item.shape == BubbleShape.OVAL &&
+            item.rowLeftFrac != null &&
+            item.rowRightFrac != null &&
+            availW >= 64 &&
+            availH >= 56
+
         var lo = minPx
         var hi = maxPx
         var best = lo
         repeat(8) {
             val mid = (lo + hi) / 2f
             paint.textSize = mid
-            val layout = buildBalancedLayout(text, availW, paint)
+            val layout = buildShapedLayout(text, availW, availH, paint, item, useOvalIndents)
             if (layout.height <= availH) {
                 best = mid
                 lo = mid
@@ -558,7 +671,7 @@ object ReaderBubbleRedrawer {
         }
 
         paint.textSize = best
-        val fillLayout = buildBalancedLayout(text, availW, paint)
+        val fillLayout = buildShapedLayout(text, availW, availH, paint, item, useOvalIndents)
         val offsetX = targetRect.left + padH.toFloat()
         val offsetY = targetRect.top + padV + max(0f, (availH - fillLayout.height) / 2f)
 
@@ -571,19 +684,75 @@ object ReaderBubbleRedrawer {
                 strokeWidth = max(3f, best * 0.18f)
                 color = if (item.isDarkBubble) Color.rgb(16, 16, 20) else Color.rgb(252, 252, 250)
             }
-            buildBalancedLayout(text, availW, strokePaint).draw(canvas)
+            buildShapedLayout(text, availW, availH, strokePaint, item, useOvalIndents).draw(canvas)
         }
         fillLayout.draw(canvas)
         canvas.restore()
     }
 
-    private fun buildBalancedLayout(text: String, widthPx: Int, paint: TextPaint): StaticLayout =
+    /**
+     * Wraps text with per-line horizontal indents matching the bubble's oval flood-fill contour so
+     * top and bottom lines curve cleanly inside rounded speech bubbles instead of clipping corners.
+     */
+    private fun buildShapedLayout(
+        text: String,
+        widthPx: Int,
+        availHeightPx: Int,
+        paint: TextPaint,
+        item: LocatedBubble,
+        useOvalIndents: Boolean,
+    ): StaticLayout {
+        val baseLayout = buildBalancedLayout(text, widthPx, paint, null, null)
+        if (!useOvalIndents || baseLayout.lineCount < 3) return baseLayout
+
+        val leftFrac = item.rowLeftFrac ?: return baseLayout
+        val rightFrac = item.rowRightFrac ?: return baseLayout
+        val lines = baseLayout.lineCount.coerceAtMost(10)
+        val estBlockH = min(availHeightPx, baseLayout.height)
+        val topFrac = ((availHeightPx - estBlockH) / 2f / availHeightPx.coerceAtLeast(1)).coerceIn(0.05f, 0.35f)
+        val blockFrac = (estBlockH.toFloat() / availHeightPx.coerceAtLeast(1)).coerceIn(0.3f, 0.9f)
+
+        val leftIndents = IntArray(lines)
+        val rightIndents = IntArray(lines)
+        val maxIndent = (widthPx * 0.24f).toInt()
+
+        for (lineIdx in 0 until lines) {
+            val yFrac = (topFrac + blockFrac * ((lineIdx + 0.5f) / lines)).coerceIn(0.06f, 0.94f)
+            val band = (yFrac * (leftFrac.size - 1)).roundToInt().coerceIn(0, leftFrac.size - 1)
+            val li = (leftFrac[band] * widthPx * 0.85f).roundToInt().coerceIn(0, maxIndent)
+            val ri = (rightFrac[band] * widthPx * 0.85f).roundToInt().coerceIn(0, maxIndent)
+            if (widthPx - li - ri >= 36) {
+                leftIndents[lineIdx] = li
+                rightIndents[lineIdx] = ri
+            }
+        }
+
+        val shaped = buildBalancedLayout(text, widthPx, paint, leftIndents, rightIndents)
+        return if (shaped.height <= availHeightPx || shaped.lineCount <= baseLayout.lineCount + 1) {
+            shaped
+        } else {
+            baseLayout
+        }
+    }
+
+    private fun buildBalancedLayout(
+        text: String,
+        widthPx: Int,
+        paint: TextPaint,
+        leftIndents: IntArray?,
+        rightIndents: IntArray?,
+    ): StaticLayout =
         StaticLayout.Builder
             .obtain(text, 0, text.length, paint, max(1, widthPx))
             .setAlignment(Layout.Alignment.ALIGN_CENTER)
             .setBreakStrategy(Layout.BREAK_STRATEGY_BALANCED)
             .setLineSpacing(0f, 1.04f)
             .setIncludePad(false)
+            .apply {
+                if (leftIndents != null && rightIndents != null) {
+                    setIndents(leftIndents, rightIndents)
+                }
+            }
             .build()
 
     private data class BgSample(val color: Int, val luma: Int, val spread: Int)

@@ -87,6 +87,8 @@ fun ReaderAppBars(
     onClickCropBorder: () -> Unit,
     translateEnabled: Boolean,
     onClickToggleTranslate: () -> Unit,
+    peekRawEnabled: Boolean,
+    onClickTogglePeekRaw: () -> Unit,
     onClickSettings: () -> Unit,
 ) {
     val backgroundColor = MaterialTheme.colorScheme
@@ -224,6 +226,8 @@ fun ReaderAppBars(
                     onClickCropBorder = onClickCropBorder,
                     translateEnabled = translateEnabled,
                     onClickToggleTranslate = onClickToggleTranslate,
+                    peekRawEnabled = peekRawEnabled,
+                    onClickTogglePeekRaw = onClickTogglePeekRaw,
                     onClickSettings = onClickSettings,
                 )
             }

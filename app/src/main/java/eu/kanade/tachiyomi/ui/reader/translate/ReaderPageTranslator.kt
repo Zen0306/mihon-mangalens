@@ -12,10 +12,16 @@ import eu.kanade.tachiyomi.ui.reader.setting.ReaderPreferences
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import logcat.LogPriority
 import okio.Buffer
 import okio.BufferedSource
@@ -27,12 +33,19 @@ import java.io.FileOutputStream
 import java.io.InputStream
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
-import kotlin.math.max
+
+data class ChapterTranslateProgress(
+    val chapterName: String,
+    val done: Int,
+    val total: Int,
+    val isRunning: Boolean,
+)
 
 /**
  * Native Mihon Reader page translator & redrawer injected into ReaderActivity.
  * - Intercepts page image buffers/streams before display in Pager, Webtoon, and WebGPU viewers
- * - Deduplicates concurrent requests and caches redrawn JPEG pages on disk (0 ms revisits)
+ * - Supports 1-tap Raw Peek (show original page without clearing translation cache)
+ * - Uses permanent offline storage for batch-translated chapters + 80 MB LRU temp cache
  * - Pre-translates upcoming pages in the background while reading so page turns feel instant
  */
 @Inject
@@ -46,13 +59,35 @@ class ReaderPageTranslator(
     private val preloadScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val inFlight = ConcurrentHashMap<String, Deferred<File?>>()
 
+    private val _peekRaw = MutableStateFlow(false)
+    val peekRaw: StateFlow<Boolean> = _peekRaw.asStateFlow()
+
+    private val _batchProgress = MutableStateFlow<ChapterTranslateProgress?>(null)
+    val batchProgress: StateFlow<ChapterTranslateProgress?> = _batchProgress.asStateFlow()
+
+    private var batchJob: Job? = null
+
     private val cacheDir: File by lazy {
         File(context.cacheDir, "mangalens_pages").apply { mkdirs() }
     }
 
-    fun isEnabled(): Boolean = readerPreferences.autoTranslateEnabled.get()
+    private val savedDir: File by lazy {
+        File(context.filesDir, "mangalens_saved").apply { mkdirs() }
+    }
 
-    fun currentConfig(): ReaderTranslateConfig = ReaderTranslateConfig(
+    fun isEnabled(): Boolean = readerPreferences.autoTranslateEnabled.get() && !_peekRaw.value
+
+    fun togglePeekRaw(): Boolean {
+        val next = !_peekRaw.value
+        _peekRaw.value = next
+        return next
+    }
+
+    fun resetPeekRaw() {
+        _peekRaw.value = false
+    }
+
+    fun currentConfig(mangaId: Long = 0L): ReaderTranslateConfig = ReaderTranslateConfig(
         enabled = readerPreferences.autoTranslateEnabled.get(),
         sourceLang = TranslateSourceLang.fromCode(readerPreferences.autoTranslateSourceLang.get()),
         targetLang = TranslateTargetLang.fromCode(readerPreferences.autoTranslateTargetLang.get()),
@@ -67,27 +102,36 @@ class ReaderPageTranslator(
         apiModel = readerPreferences.autoTranslateApiModel.get(),
         apiBaseUrl = readerPreferences.autoTranslateApiBaseUrl.get(),
         glossary = readerPreferences.autoTranslateGlossary.get(),
+        mangaGlossary = ReaderGlossaryProcessor.readMangaGlossary(
+            readerPreferences.autoTranslateMangaGlossaries.get(),
+            mangaId,
+        ),
+        honorificMode = TranslateHonorificMode.fromId(readerPreferences.autoTranslateHonorifics.get()),
+        visionMode = readerPreferences.autoTranslateVisionMode.get(),
+        mangaId = mangaId,
     )
 
     /**
      * Used by PagerPageHolder & WebtoonPageHolder.
      */
     suspend fun translateBufferIfEnabled(page: ReaderPage, rawBuffer: Buffer): BufferedSource {
-        val config = currentConfig()
+        if (_peekRaw.value) return rawBuffer
+        val mangaId = runCatching { page.chapter.chapter.mangaId }.getOrDefault(0L)
+        val config = currentConfig(mangaId)
         if (!config.enabled) return rawBuffer
 
         if (ImageUtil.isAnimatedAndSupported(rawBuffer)) return rawBuffer
 
         val key = pageCacheKey(page, config)
-        val existing = cacheFile(key)
-        if (existing.exists() && existing.length() > 0L) {
+        val existing = findCachedFile(key)
+        if (existing != null) {
             return withContext(Dispatchers.IO) {
                 existing.inputStream().use { Buffer().readFrom(it) }
             }
         }
 
         val rawBytes = rawBuffer.clone().readByteArray()
-        val translatedFile = getOrTranslate(key, rawBytes, config) ?: return rawBuffer
+        val translatedFile = getOrTranslate(key, rawBytes, config, permanent = false) ?: return rawBuffer
         return withContext(Dispatchers.IO) {
             translatedFile.inputStream().use { Buffer().readFrom(it) }
         }
@@ -97,12 +141,14 @@ class ReaderPageTranslator(
      * Used by WebGpuViewer.
      */
     suspend fun translateStreamIfEnabled(page: ReaderPage, rawStream: InputStream): InputStream {
-        val config = currentConfig()
+        if (_peekRaw.value) return rawStream
+        val mangaId = runCatching { page.chapter.chapter.mangaId }.getOrDefault(0L)
+        val config = currentConfig(mangaId)
         if (!config.enabled) return rawStream
 
         val key = pageCacheKey(page, config)
-        val existing = cacheFile(key)
-        if (existing.exists() && existing.length() > 0L) {
+        val existing = findCachedFile(key)
+        if (existing != null) {
             rawStream.close()
             return existing.inputStream()
         }
@@ -113,7 +159,7 @@ class ReaderPageTranslator(
             return ByteArrayInputStream(rawBytes)
         }
 
-        val translatedFile = getOrTranslate(key, rawBytes, config)
+        val translatedFile = getOrTranslate(key, rawBytes, config, permanent = false)
         return if (translatedFile != null && translatedFile.exists()) {
             translatedFile.inputStream()
         } else {
@@ -123,25 +169,27 @@ class ReaderPageTranslator(
 
     /**
      * Silently pre-translates the next 2 already-loaded pages in the background while the reader
-     * is reading the current page so page flips feel instantaneous!
+     * is reading the current page so page flips feel instantaneous.
      */
     fun preloadAhead(pages: List<ReaderPage>?, currentIndex: Int) {
-        val config = currentConfig()
-        if (!config.enabled || pages == null) return
+        if (_peekRaw.value || pages.isNullOrEmpty()) return
+        val mangaId = runCatching { pages.first().chapter.chapter.mangaId }.getOrDefault(0L)
+        val config = currentConfig(mangaId)
+        if (!config.enabled) return
 
         for (offset in 1..2) {
             val next = pages.getOrNull(currentIndex + offset) ?: continue
             if (next.status != Page.State.Ready) continue
             val streamFn = next.stream ?: continue
             val key = pageCacheKey(next, config)
-            if (cacheFile(key).exists() || inFlight.containsKey(key)) continue
+            if (findCachedFile(key) != null || inFlight.containsKey(key)) continue
 
             preloadScope.launch {
                 try {
                     val bytes = withContext(Dispatchers.IO) { streamFn().use { it.readBytes() } }
                     val probe = Buffer().write(bytes)
                     if (!ImageUtil.isAnimatedAndSupported(probe)) {
-                        val _ = getOrTranslate(key, bytes, config)
+                        val _ = getOrTranslate(key, bytes, config, permanent = false)
                     }
                 } catch (_: Throwable) {
                 }
@@ -149,10 +197,80 @@ class ReaderPageTranslator(
         }
     }
 
-    fun clearCache() {
+    /**
+     * Batch-translates every page in the current chapter and stores the redrawn pages in permanent
+     * offline storage (immune to the 80 MB temporary LRU eviction).
+     */
+    fun batchTranslateChapter(
+        pages: List<ReaderPage>,
+        chapterName: String,
+        onComplete: () -> Unit = {},
+    ) {
+        if (pages.isEmpty()) return
+        batchJob?.cancel()
+        val mangaId = runCatching { pages.first().chapter.chapter.mangaId }.getOrDefault(0L)
+        val config = currentConfig(mangaId).copy(enabled = true)
+        if (!readerPreferences.autoTranslateEnabled.get()) {
+            readerPreferences.autoTranslateEnabled.set(true)
+        }
+        resetPeekRaw()
+
+        batchJob = preloadScope.launch {
+            val total = pages.size
+            _batchProgress.value = ChapterTranslateProgress(chapterName, 0, total, isRunning = true)
+            var done = 0
+            try {
+                for (page in pages) {
+                    val key = pageCacheKey(page, config)
+                    val savedFile = savedFile(key)
+                    if (!savedFile.exists() || savedFile.length() == 0L) {
+                        val existingTemp = cacheFile(key)
+                        if (existingTemp.exists() && existingTemp.length() > 0L) {
+                            withContext(Dispatchers.IO) {
+                                existingTemp.copyTo(savedFile, overwrite = true)
+                            }
+                        } else {
+                            if (page.status != Page.State.Ready) {
+                                page.chapter.pageLoader?.loadPage(page)
+                                val _ = withTimeoutOrNull(15_000L) {
+                                    page.statusFlow.first { it == Page.State.Ready || it is Page.State.Error }
+                                }
+                            }
+                            val streamFn = page.stream
+                            if (page.status == Page.State.Ready && streamFn != null) {
+                                val _ = runCatching {
+                                    val bytes = withContext(Dispatchers.IO) { streamFn().use { it.readBytes() } }
+                                    val probe = Buffer().write(bytes)
+                                    if (!ImageUtil.isAnimatedAndSupported(probe)) {
+                                        val _ = getOrTranslate(key, bytes, config, permanent = true)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    done++
+                    _batchProgress.value = ChapterTranslateProgress(chapterName, done, total, isRunning = true)
+                }
+            } finally {
+                _batchProgress.value = ChapterTranslateProgress(chapterName, done, total, isRunning = false)
+                withContext(Dispatchers.Main) { onComplete() }
+            }
+        }
+    }
+
+    fun cancelBatchTranslate() {
+        batchJob?.cancel()
+        batchJob = null
+        _batchProgress.value = null
+    }
+
+    fun clearCache(includePermanentSaved: Boolean = false) {
         engine.clearContextAndCache()
         preloadScope.launch(Dispatchers.IO) {
             cacheDir.listFiles()?.forEach { it.delete() }
+            if (includePermanentSaved) {
+                savedDir.listFiles()?.forEach { it.delete() }
+            }
         }
     }
 
@@ -160,14 +278,22 @@ class ReaderPageTranslator(
         key: String,
         rawBytes: ByteArray,
         config: ReaderTranslateConfig,
+        permanent: Boolean,
     ): File? {
-        val existing = cacheFile(key)
-        if (existing.exists() && existing.length() > 0L) return existing
+        val targetFile = if (permanent) savedFile(key) else cacheFile(key)
+        val existing = findCachedFile(key)
+        if (existing != null) {
+            if (permanent && existing != targetFile) {
+                withContext(Dispatchers.IO) { existing.copyTo(targetFile, overwrite = true) }
+                return targetFile
+            }
+            return existing
+        }
 
         val deferred = inFlight.computeIfAbsent(key) {
             preloadScope.async(Dispatchers.Default) {
                 try {
-                    performTranslateAndRedraw(rawBytes, config, existing)
+                    performTranslateAndRedraw(rawBytes, config, targetFile, permanent)
                 } finally {
                     inFlight.remove(key)
                 }
@@ -180,13 +306,14 @@ class ReaderPageTranslator(
         rawBytes: ByteArray,
         config: ReaderTranslateConfig,
         destFile: File,
+        permanent: Boolean,
     ): File? {
         val bitmap = decodeSafeBitmap(rawBytes) ?: return null
         return try {
             val bubbles = engine.recognizeBubbles(bitmap, config)
             if (bubbles.isEmpty()) return null
 
-            val translations = engine.translateBatch(bubbles.map { it.text }, config)
+            val translations = engine.translateBubbles(bitmap, bubbles, config)
             val redrawn = ReaderBubbleRedrawer.redrawPage(
                 context = context,
                 rawBitmap = bitmap,
@@ -197,12 +324,14 @@ class ReaderPageTranslator(
 
             try {
                 withContext(Dispatchers.IO) {
-                    val tmp = File(cacheDir, "${destFile.name}.tmp")
+                    val parentDir = destFile.parentFile ?: cacheDir
+                    parentDir.mkdirs()
+                    val tmp = File(parentDir, "${destFile.name}.tmp")
                     FileOutputStream(tmp).use { fos ->
                         redrawn.compress(Bitmap.CompressFormat.JPEG, 92, fos)
                     }
                     tmp.renameTo(destFile)
-                    trimDiskCacheIfNeeded()
+                    if (!permanent) trimDiskCacheIfNeeded()
                 }
                 destFile
             } finally {
@@ -245,7 +374,17 @@ class ReaderPageTranslator(
         return digest.take(12).joinToString("") { "%02x".format(it) }
     }
 
+    private fun findCachedFile(key: String): File? {
+        val permanent = savedFile(key)
+        if (permanent.exists() && permanent.length() > 0L) return permanent
+        val temp = cacheFile(key)
+        if (temp.exists() && temp.length() > 0L) return temp
+        return null
+    }
+
     private fun cacheFile(key: String): File = File(cacheDir, "$key.jpg")
+
+    private fun savedFile(key: String): File = File(savedDir, "$key.jpg")
 
     private fun trimDiskCacheIfNeeded() {
         val files = cacheDir.listFiles() ?: return

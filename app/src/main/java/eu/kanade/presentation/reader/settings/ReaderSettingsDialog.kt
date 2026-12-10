@@ -15,6 +15,7 @@ import androidx.compose.ui.window.DialogWindowProvider
 import eu.kanade.presentation.components.TabbedDialog
 import eu.kanade.presentation.components.TabbedDialogPaddings
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderSettingsViewModel
+import eu.kanade.tachiyomi.ui.reader.translate.ChapterTranslateProgress
 import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.i18n.stringResource
 
@@ -24,7 +25,10 @@ fun ReaderSettingsDialog(
     onShowMenus: () -> Unit,
     onHideMenus: () -> Unit,
     viewModel: ReaderSettingsViewModel,
+    batchTranslateProgress: ChapterTranslateProgress? = null,
     onApplyTranslateChanges: () -> Unit = {},
+    onBatchTranslateChapter: () -> Unit = {},
+    onCancelBatchTranslate: () -> Unit = {},
     onClearTranslateCache: () -> Unit = {},
 ) {
     val tabTitles = listOf(
@@ -37,7 +41,7 @@ fun ReaderSettingsDialog(
 
     BoxWithConstraints {
         TabbedDialog(
-            modifier = Modifier.heightIn(max = maxHeight * 0.75f),
+            modifier = Modifier.heightIn(max = maxHeight * 0.78f),
             onDismissRequest = {
                 onDismissRequest()
                 onShowMenus()
@@ -68,11 +72,14 @@ fun ReaderSettingsDialog(
                     2 -> ColorFilterPage(viewModel)
                     3 -> TranslateSettingsPage(
                         viewModel = viewModel,
+                        batchProgress = batchTranslateProgress,
                         onApplyAndReload = {
                             onApplyTranslateChanges()
                             onDismissRequest()
                             onShowMenus()
                         },
+                        onBatchTranslateChapter = onBatchTranslateChapter,
+                        onCancelBatchTranslate = onCancelBatchTranslate,
                         onClearCacheAndReload = {
                             onClearTranslateCache()
                             onDismissRequest()

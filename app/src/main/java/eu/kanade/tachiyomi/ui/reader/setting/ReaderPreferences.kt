@@ -148,6 +148,13 @@ class ReaderPreferences(
 
     val autoTranslateGlossary: Preference<String> = preferenceStore.getString("mangalens_glossary", "")
 
+    val autoTranslateMangaGlossaries: Preference<String> =
+        preferenceStore.getString("mangalens_manga_glossaries_json", "{}")
+
+    val autoTranslateHonorifics: Preference<String> = preferenceStore.getString("mangalens_honorifics", "keep")
+
+    val autoTranslateVisionMode: Preference<Boolean> = preferenceStore.getBoolean("mangalens_vision_mode", false)
+
     // endregion
 
     // region Split two-page spread

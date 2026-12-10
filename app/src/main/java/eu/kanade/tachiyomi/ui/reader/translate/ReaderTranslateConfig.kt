@@ -45,16 +45,39 @@ enum class TranslateTargetLang(
 enum class TranslateEngine(
     val id: String,
     val label: String,
+    val requiresUserApiKey: Boolean,
+    val supportsVision: Boolean,
 ) {
-    FREE_ONLINE("google_free", "Free Online"),
-    GEMINI("gemini", "Gemini Flash"),
-    OPENAI("openai", "OpenAI-Compat"),
-    DEEPL("deepl", "DeepL"),
+    FREE_ONLINE("google_free", "Free Online", requiresUserApiKey = false, supportsVision = false),
+    OFFLINE_MLKIT("mlkit_offline", "Offline ML Kit", requiresUserApiKey = false, supportsVision = false),
+    GEMINI("gemini", "Gemini Flash", requiresUserApiKey = true, supportsVision = true),
+    OPENAI("openai", "OpenAI-Compat", requiresUserApiKey = true, supportsVision = true),
+    DEEPL("deepl", "DeepL", requiresUserApiKey = true, supportsVision = false),
     ;
 
     companion object {
         fun fromId(id: String?): TranslateEngine =
             entries.firstOrNull { it.id == id } ?: FREE_ONLINE
+    }
+}
+
+enum class TranslateHonorificMode(
+    val id: String,
+    val label: String,
+    val promptRule: String,
+) {
+    KEEP("keep", "Keep (-san/-kun)", "Preserve Japanese honorifics (-san, -kun, -chan, -sama, -sensei, senpai)."),
+    NATURALIZE(
+        "naturalize",
+        "Drop / Natural",
+        "Adapt or omit honorifics naturally for fluent target-language dialogue.",
+    ),
+    LITERAL("literal", "Literal", "Stay close to the original wording and nuance with minimal localization."),
+    ;
+
+    companion object {
+        fun fromId(id: String?): TranslateHonorificMode =
+            entries.firstOrNull { it.id == id } ?: KEEP
     }
 }
 
@@ -88,8 +111,16 @@ data class ReaderTranslateConfig(
     val apiModel: String,
     val apiBaseUrl: String,
     val glossary: String,
+    val mangaGlossary: String = "",
+    val honorificMode: TranslateHonorificMode = TranslateHonorificMode.KEEP,
+    val visionMode: Boolean = false,
+    val mangaId: Long = 0L,
 ) {
+    val effectiveVisionMode: Boolean
+        get() = visionMode && engine.supportsVision && apiKey.isNotBlank()
+
     fun cacheFingerprint(): String = buildString {
+        append("v2_")
         append(sourceLang.code).append('_')
         append(targetLang.code).append('_')
         append(engine.id).append('_')
@@ -98,9 +129,12 @@ data class ReaderTranslateConfig(
         append(if (filterSfx) '1' else '0')
         append(if (smallTextBoost) '1' else '0')
         append(if (allCaps) '1' else '0')
+        append(if (effectiveVisionMode) '1' else '0')
+        append('_').append(honorificMode.id)
         append('_').append(fontScalePercent)
         append('_').append(apiModel.hashCode())
         append('_').append(glossary.hashCode())
+        append('_').append(mangaGlossary.hashCode())
     }
 }
 

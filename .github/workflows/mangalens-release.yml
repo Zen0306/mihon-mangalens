@@ -63,9 +63,12 @@ jobs:
 
           ### Highlights
           - **Installs side-by-side** with official Mihon (\`app.mihon.mangalens\`) — restore your \`.tachibk\` backup right in!
-          - **1-Tap Auto-Translate toggle** right in the reader bottom bar + full **Translate** settings tab
-          - **100% Free out of the box** (Free Online batch translator + on-device Play Services ML Kit OCR; optional BYO Gemini Flash / OpenAI / DeepL keys + glossary)
-          - **Smooth zooming & panning**: translations are redrawn straight into the manga pages and cached on disk for instant revisits"
+          - **100% Free out of the box** (multi-endpoint Free Online + on-device Play Services ML Kit OCR + built-in **Offline ML Kit** fallback)
+          - **User-provided API keys (BYO key)**: Optional **Gemini Flash**, **OpenAI-Compatible**, and **DeepL** engines — plus optional **Vision AI Mode** (sends page image with numbered boxes using your own Gemini/OpenAI key to correct kanji OCR and read expressions/speaker tone)
+          - **Per-Manga Glossary & Name Locking**: Works on **every** engine (including Free Online!) + per-series dialogue memory + honorific style control (\`Keep -san/-kun\`, \`Drop / Natural\`, \`Literal\`)
+          - **Screentone & Small-Text Kanji Boost**: Percentile auto-leveling + halftone smoothing before 2.35× re-OCR
+          - **Pro Oval Speech-Bubble Lettering**: Contour-aware oval text wrapping + emotion styling (shouts / whispers / narration boxes) + distance-weighted artwork inpainting
+          - **1-Tap Raw Peek & Permanent Offline Batch Save**: Toggle original raw pages anytime from the reader bottom bar, or pre-translate & save an entire chapter permanently offline"
 
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
             gh release upload "$TAG_NAME" release-apks/*.apk --clobber
