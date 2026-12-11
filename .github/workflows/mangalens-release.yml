@@ -54,24 +54,27 @@ jobs:
           TAG_NAME: ${{ github.ref_name }}
         run: |
           set -e
-          NOTES="Mihon Lens (${TAG_NAME}) — Custom Mihon fork with native MangaLens auto-translation, speech-bubble cleaning/redrawing, artwork inpainting, comic fonts (Balsamiq Comic & Comic Neue), and background lookahead pre-translation built directly into Mihon's reader (Pager, Webtoon & WebGPU).
+          cat <<'EOF' > release-notes.md
+          Mihon Lens (__TAG__) — Custom Mihon fork with native MangaLens auto-translation, speech-bubble cleaning/redrawing, artwork inpainting, comic fonts (Balsamiq Comic, Comic Neue & custom `.ttf`/`.otf`), and directional background lookahead pre-translation built directly into Mihon's reader (Pager, Webtoon & WebGPU).
 
           ### Which APK should I install?
-          - **mihon-lens-arm64-v8a-${TAG_NAME}.apk** — Recommended for virtually all modern Android phones & tablets
-          - **mihon-lens-armeabi-v7a-${TAG_NAME}.apk** — Older 32-bit ARM Android devices
-          - **mihon-lens-universal-${TAG_NAME}.apk** — Works on any device architecture
+          - **mihon-lens-arm64-v8a-__TAG__.apk** — Recommended for virtually all modern Android phones & tablets
+          - **mihon-lens-armeabi-v7a-__TAG__.apk** — Older 32-bit ARM Android devices
+          - **mihon-lens-universal-__TAG__.apk** — Works on any device architecture
 
           ### Highlights
-          - **Installs side-by-side** with official Mihon (\`app.mihon.mangalens\`) — restore your \`.tachibk\` backup right in!
+          - **Installs side-by-side** with official Mihon (`app.mihon.mangalens`) — restore your `.tachibk` backup right in!
           - **Massive Speed & RAM Overhaul**: Persistent OkHttp HTTP/2 connection pooling, **dirty-rect ROI bubble redrawing** (5–10× less RAM & CPU on long webtoons), parallel tile & small-bubble OCR, `<0.5 ms` blank/spacer skip, **WebP Lossy (Q88)** cache (35–50% smaller storage), content-hash deduplication across mirrors, directional lookahead, thermal/battery throttling, Wi-Fi-only guard, and automatic idle ML Kit cleanup
-          - **Smarter Manga OCR & Typesetting**: Per-column vertical Japanese strip slicing, dual-pass normal/inverted consensus on mid-grey bubbles, 1–2 px anti-leak border closing, figure-8 double-bubble waist splitting, chromatic text ink preservation, optical vertical centering, **90+ JP/KR SFX Dictionary**, and **custom \`.ttf\`/\`.otf\` comic font import**
-          - **100% Free & Local-First + BYO Key Power**: Free Online 3-tier + Offline ML Kit + **Local LLM (Ollama / LM Studio LAN)** with zero API key needed, plus **OpenRouter / Groq / DeepSeek** quick presets, **Selective Hybrid Vision AI** (~55% API quota savings), 5 dialogue tone presets, pipe-alias glossaries (\`A|B=Name\`), and JSON glossary backup/restore
-          - **Full Mihon Workflow Integration**: Multi-select **"Translate" action in Manga Details** with Android progress notifications, **Translated Save / Share / Copy** in the reader, Long-Press Bubble Editor + \`.cbz\` export, and hardware keyboard shortcuts (\`T\` toggle translate, \`R\` raw peek, \`E\` edit bubbles)"
+          - **Smarter Manga OCR & Typesetting**: Per-column vertical Japanese strip slicing, dual-pass normal/inverted consensus on mid-grey bubbles, 1–2 px anti-leak border closing, figure-8 double-bubble waist splitting, chromatic text ink preservation, optical vertical centering, **90+ JP/KR SFX Dictionary**, and **custom `.ttf`/`.otf` comic font import**
+          - **100% Free & Local-First + BYO Key Power**: Free Online 3-tier + Offline ML Kit + **Local LLM (Ollama / LM Studio LAN)** with zero API key needed, plus **OpenRouter / Groq / DeepSeek** quick presets, **Selective Hybrid Vision AI** (~55% API quota savings), 5 dialogue tone presets, pipe-alias glossaries (`A|B=Name`), and JSON glossary backup/restore
+          - **Full Mihon Workflow Integration**: Multi-select **Translate** action in Manga Details with Android progress notifications, **Translated Save / Share / Copy** in the reader, Long-Press Bubble Editor + `.cbz` export, and hardware keyboard shortcuts (`T` toggle translate, `R` raw peek, `E` edit bubbles)
+          EOF
+          sed -i "s/__TAG__/${TAG_NAME}/g" release-notes.md
 
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
             gh release upload "$TAG_NAME" release-apks/*.apk --clobber
           else
             gh release create "$TAG_NAME" release-apks/*.apk \
               --title "Mihon Lens $TAG_NAME" \
-              --notes "$NOTES"
+              --notes-file release-notes.md
           fi
