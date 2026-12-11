@@ -21,6 +21,7 @@ object ReaderBubbleMerger {
     private val CJK_SPACE_BETWEEN =
         Regex("([\\u3040-\\u30FF\\u4E00-\\u9FFF])\\s+([\\u3040-\\u30FF\\u4E00-\\u9FFF])")
     private val MULTI_DOT = Regex("[・。\\.]{3,}")
+    private val ARTWORK_HALLUCINATION_REGEX = Regex("^[Il1|0OoTtXxVv+\\-=_/\\\\一二三丨口十人]$")
 
     fun cleanText(raw: String, sourceLang: TranslateSourceLang): String {
         var text = raw
@@ -64,6 +65,7 @@ object ReaderBubbleMerger {
         imageHeight: Int,
         filterFurigana: Boolean,
         filterSfx: Boolean,
+        sfxMode: TranslateSfxMode = if (filterSfx) TranslateSfxMode.SKIP else TranslateSfxMode.TRANSLATE,
     ): List<ReaderMergedBubble> {
         var cleaned = rawElements
             .map { it.copy(text = it.text.trim()) }
@@ -132,13 +134,24 @@ object ReaderBubbleMerger {
         }
 
         val joinWithSpace = sourceLang == TranslateSourceLang.KOREAN || sourceLang == TranslateSourceLang.AUTO
-        val merged = groups.values
-            .mapNotNull { group ->
-                val bubble = buildMergedBubble(group, sourceLang, joinWithSpace) ?: return@mapNotNull null
-                if (group.size == 1 && isLikelyArtworkHallucination(bubble.text)) return@mapNotNull null
-                bubble
+        val merged = groups.values.mapNotNull { group ->
+            val bubble = buildMergedBubble(group, sourceLang, joinWithSpace) ?: return@mapNotNull null
+            if (group.size == 1 && isLikelyArtworkHallucination(bubble.text)) return@mapNotNull null
+            val detectedSfx = isLikelySfx(bubble, sourceLang) ||
+                ReaderSfxDictionary.lookup(bubble.text, sourceLang) != null
+            when (sfxMode) {
+                TranslateSfxMode.SKIP -> if (detectedSfx) null else bubble
+                TranslateSfxMode.DICTIONARY -> {
+                    if (detectedSfx) {
+                        val hasDictHit = ReaderSfxDictionary.lookup(bubble.text, sourceLang) != null
+                        if (hasDictHit) bubble.copy(isSfx = true) else null
+                    } else {
+                        bubble
+                    }
+                }
+                TranslateSfxMode.TRANSLATE -> bubble.copy(isSfx = detectedSfx)
             }
-            .filter { b -> !filterSfx || !isLikelySfx(b, sourceLang) }
+        }
 
         return merged.sortedWith(
             when {
@@ -157,6 +170,9 @@ object ReaderBubbleMerger {
         )
     }
 
+    /**
+     * Strips narrow right-hugging ruby furigana while keeping detached side-comments intact.
+     */
     private fun stripFurigana(elements: List<ReaderOcrElement>): List<ReaderOcrElement> {
         if (elements.size < 2) return elements
         return elements.filterIndexed { idx, candidate ->
@@ -168,17 +184,15 @@ object ReaderBubbleMerger {
                 val main = elements[otherIdx]
                 if (!main.isVertical) return@any false
 
-                val narrower = candidate.width <= main.width * 0.45f
+                val narrower = candidate.width <= main.width * 0.44f
                 val rightOfMain = candidate.left >= main.right - main.width * 0.25f
                 val hGap = horizontalGap(candidate, main)
                 val yOverlap = overlapLength(candidate.top, candidate.bottom, main.top, main.bottom)
-                narrower && rightOfMain && hGap <= max(main.width * 0.55f, 10f) && yOverlap >= candidate.height * 0.55f
+                narrower && rightOfMain && hGap <= max(main.width * 0.45f, 8f) && yOverlap >= candidate.height * 0.55f
             }
             !isRuby
         }
     }
-
-    private val ARTWORK_HALLUCINATION_REGEX = Regex("^[Il1|0OoTtXxVv+\\-=_/\\\\一二三丨口十人]$")
 
     private fun isLikelyArtworkHallucination(text: String): Boolean {
         val t = text.trim()

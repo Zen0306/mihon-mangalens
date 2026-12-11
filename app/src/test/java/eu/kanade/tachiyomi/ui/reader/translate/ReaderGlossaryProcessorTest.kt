@@ -68,4 +68,27 @@ class ReaderGlossaryProcessorTest {
         entries.first { it.source == "先輩" }.target shouldBe "Senior"
         entries.first { it.source == "お兄ちゃん" }.target shouldBe "Onii-chan"
     }
+
+    @Test
+    fun `expands pipe-separated aliases cleanly`() {
+        val entries = ReaderGlossaryProcessor.parseEntries(
+            globalGlossary = "",
+            mangaGlossary = "五条悟|五条先生|悟=Gojo",
+        )
+
+        entries shouldHaveSize 3
+        entries.first { it.source == "五条悟" }.target shouldBe "Gojo"
+        entries.first { it.source == "五条先生" }.target shouldBe "Gojo"
+        entries.first { it.source == "悟" }.target shouldBe "Gojo"
+    }
+
+    @Test
+    fun `exports and imports glossary backup JSON cleanly`() {
+        val mangaJson = ReaderGlossaryProcessor.writeMangaGlossary("{}", 42L, "五条悟|五条先生=Gojo")
+        val exported = ReaderGlossaryProcessor.exportBackupJson("先輩=Senpai", mangaJson)
+        val imported = ReaderGlossaryProcessor.importBackupJson(exported)
+
+        imported?.globalGlossary shouldBe "先輩=Senpai"
+        imported?.mangaGlossaries?.get("42") shouldBe "五条悟|五条先生=Gojo"
+    }
 }

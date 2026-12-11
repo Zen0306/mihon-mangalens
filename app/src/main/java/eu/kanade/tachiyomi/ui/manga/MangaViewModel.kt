@@ -42,12 +42,14 @@ import eu.kanade.presentation.util.formattedMessage
 import eu.kanade.tachiyomi.data.cache.CoverCache
 import eu.kanade.tachiyomi.data.download.DownloadCache
 import eu.kanade.tachiyomi.data.download.DownloadManager
+import eu.kanade.tachiyomi.data.download.DownloadProvider
 import eu.kanade.tachiyomi.data.download.model.Download
 import eu.kanade.tachiyomi.data.track.EnhancedTracker
 import eu.kanade.tachiyomi.data.track.TrackerManager
 import eu.kanade.tachiyomi.source.Source
 import eu.kanade.tachiyomi.source.getNameForMangaInfo
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderPreferences
+import eu.kanade.tachiyomi.ui.reader.translate.ReaderPageTranslator
 import eu.kanade.tachiyomi.util.chapter.getNextUnread
 import eu.kanade.tachiyomi.util.removeCovers
 import eu.kanade.tachiyomi.util.system.toast
@@ -144,6 +146,8 @@ class MangaViewModel(
     private val sourceManager: SourceManager,
     private val refreshTracks: RefreshTracks,
     private val coverCache: CoverCache,
+    private val downloadProvider: DownloadProvider,
+    private val pageTranslator: ReaderPageTranslator,
 ) : ViewModel() {
 
     private val subscriberGate = SubscriberGate()
@@ -760,6 +764,49 @@ class MangaViewModel(
         viewModelScope.launch {
             downloadManager.cancelQueuedDownloads(listOf(activeDownload))
             updateDownloadState(activeDownload.apply { status = Download.State.NOT_DOWNLOADED })
+        }
+    }
+
+    fun translateDownloadedChapters(chapters: List<Chapter>) {
+        toggleAllSelection(false)
+        val manga = successState?.manga ?: return
+        val source = successState?.source ?: return
+        if (chapters.isEmpty()) return
+
+        viewModelScope.launch {
+            val eligible = withContext(Dispatchers.IO) {
+                if (source.isLocal()) {
+                    chapters
+                } else {
+                    chapters.filter { ch ->
+                        downloadManager.isChapterDownloadedOnDisk(
+                            ch.name,
+                            ch.scanlator,
+                            ch.url,
+                            manga.title,
+                            source,
+                        )
+                    }
+                }
+            }
+            if (eligible.isEmpty()) {
+                val _ = snackbarHostState.showSnackbar(
+                    message = "Download chapters first to batch-translate them offline",
+                    duration = SnackbarDuration.Short,
+                )
+                return@launch
+            }
+            pageTranslator.batchTranslateDownloadedChapters(
+                manga = manga,
+                source = source,
+                chapters = eligible,
+                downloadManager = downloadManager,
+                downloadProvider = downloadProvider,
+            )
+            val _ = snackbarHostState.showSnackbar(
+                message = "Translating ${eligible.size} chapter(s) in background…",
+                duration = SnackbarDuration.Short,
+            )
         }
     }
 

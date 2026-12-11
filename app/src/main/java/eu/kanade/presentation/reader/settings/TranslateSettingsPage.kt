@@ -4,8 +4,11 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.text.input.TextObfuscationMode
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.material3.Button
@@ -18,6 +21,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedSecureTextField
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SuggestionChip
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -31,6 +35,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import eu.kanade.presentation.components.TabbedDialogPaddings
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderSettingsViewModel
+import eu.kanade.tachiyomi.ui.reader.translate.CacheStorageStats
 import eu.kanade.tachiyomi.ui.reader.translate.ChapterTranslateProgress
 import eu.kanade.tachiyomi.ui.reader.translate.ReaderGlossaryProcessor
 import eu.kanade.tachiyomi.ui.reader.translate.ReaderMangaSettingsStore
@@ -38,8 +43,10 @@ import eu.kanade.tachiyomi.ui.reader.translate.ReaderOcrAndTranslator
 import eu.kanade.tachiyomi.ui.reader.translate.TranslateEngine
 import eu.kanade.tachiyomi.ui.reader.translate.TranslateFontStyle
 import eu.kanade.tachiyomi.ui.reader.translate.TranslateHonorificMode
+import eu.kanade.tachiyomi.ui.reader.translate.TranslateSfxMode
 import eu.kanade.tachiyomi.ui.reader.translate.TranslateSourceLang
 import eu.kanade.tachiyomi.ui.reader.translate.TranslateTargetLang
+import eu.kanade.tachiyomi.ui.reader.translate.TranslateTonePreset
 import kotlinx.coroutines.launch
 import mihon.icons.materialsymbols.MaterialSymbols
 import mihon.icons.materialsymbols.roundedfilled.Visibility
@@ -47,19 +54,44 @@ import mihon.icons.materialsymbols.roundedfilled.VisibilityOff
 import tachiyomi.presentation.core.components.CheckboxItem
 import tachiyomi.presentation.core.components.SliderItem
 import tachiyomi.presentation.core.util.collectAsState
+import java.util.Locale
+
+private data class ProviderPreset(
+    val label: String,
+    val baseUrl: String,
+    val model: String,
+)
+
+private val OPENAI_PRESETS = listOf(
+    ProviderPreset("OpenAI", "https://api.openai.com/v1", "gpt-4o-mini"),
+    ProviderPreset("OpenRouter", "https://openrouter.ai/api/v1", "google/gemini-2.0-flash-001"),
+    ProviderPreset("Groq", "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile"),
+    ProviderPreset("DeepSeek", "https://api.deepseek.com/v1", "deepseek-chat"),
+)
+
+private val LOCAL_LLM_PRESETS = listOf(
+    ProviderPreset("Ollama LAN", "http://192.168.1.100:11434/v1", "qwen2.5:7b"),
+    ProviderPreset("LM Studio LAN", "http://192.168.1.100:1234/v1", "local-model"),
+)
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun ColumnScope.TranslateSettingsPage(
     viewModel: ReaderSettingsViewModel,
     batchProgress: ChapterTranslateProgress?,
+    cacheStats: CacheStorageStats?,
+    hasCustomFont: Boolean,
     onApplyAndReload: () -> Unit,
     onBatchTranslateChapter: () -> Unit,
     onExportChapterCbz: () -> Unit,
     onCancelBatchTranslate: () -> Unit,
     onEditCurrentPageBubbles: () -> Unit,
     onTestApiKey: suspend (Long) -> ReaderOcrAndTranslator.ApiKeyTestResult,
-    onClearCacheAndReload: () -> Unit,
+    onImportCustomFont: () -> Unit,
+    onExportGlossaries: () -> Unit,
+    onImportGlossaries: () -> Unit,
+    onClearTempCacheAndReload: () -> Unit,
+    onClearAllCacheAndReload: () -> Unit,
 ) {
     val prefs = viewModel.preferences
     val manga by viewModel.mangaFlow.collectAsState()
@@ -76,6 +108,10 @@ internal fun ColumnScope.TranslateSettingsPage(
     val fontId by prefs.autoTranslateFontStyle.collectAsState()
     val fontScale by prefs.autoTranslateFontScale.collectAsState()
     val honorificId by prefs.autoTranslateHonorifics.collectAsState()
+    val toneId by prefs.autoTranslateTonePreset.collectAsState()
+    val sfxModeId by prefs.autoTranslateSfxMode.collectAsState()
+    val visionMode by prefs.autoTranslateVisionMode.collectAsState()
+    val cacheMaxMb by prefs.autoTranslateCacheMaxMb.collectAsState()
     val apiModel by prefs.autoTranslateApiModel.collectAsState()
     val apiBaseUrl by prefs.autoTranslateApiBaseUrl.collectAsState()
     val globalGlossary by prefs.autoTranslateGlossary.collectAsState()
@@ -168,71 +204,137 @@ internal fun ColumnScope.TranslateSettingsPage(
         }
     }
 
-    if (activeEngine.requiresUserApiKey) {
+    if (activeEngine.requiresUserApiKey || activeEngine == TranslateEngine.LOCAL_OLLAMA) {
         Text(
-            text = "Provide your own ${activeEngine.label} API key (stored only on your device). " +
-                "Falls back to Free Online if blank.",
+            text = if (activeEngine == TranslateEngine.LOCAL_OLLAMA) {
+                "Connects to Ollama or LM Studio on your PC/LAN (100% free & private, no API key required). " +
+                    "Falls back to Free Online if unreachable."
+            } else {
+                "Provide your own ${activeEngine.label} API key (stored only on your device). " +
+                    "Falls back to Free Online if blank."
+            },
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = TabbedDialogPaddings.Horizontal, vertical = 4.dp),
         )
-        val apiKeyState = rememberTextFieldState(initialText = prefs.autoTranslateApiKey.get())
-        var hideApiKey by remember { mutableStateOf(true) }
-        LaunchedEffect(apiKeyState.text) {
-            prefs.autoTranslateApiKey.set(apiKeyState.text.toString().trim())
-        }
-        OutlinedSecureTextField(
-            state = apiKeyState,
-            label = { Text("Your ${activeEngine.label} API key") },
-            trailingIcon = {
-                IconButton(onClick = { hideApiKey = !hideApiKey }) {
-                    Icon(
-                        imageVector = if (hideApiKey) {
-                            MaterialSymbols.RoundedFilled.Visibility
-                        } else {
-                            MaterialSymbols.RoundedFilled.VisibilityOff
+
+        if (activeEngine == TranslateEngine.OPENAI) {
+            ChipFlow {
+                OPENAI_PRESETS.forEach { preset ->
+                    SuggestionChip(
+                        onClick = {
+                            prefs.autoTranslateApiBaseUrl.set(preset.baseUrl)
+                            prefs.autoTranslateApiModel.set(preset.model)
+                            testResult = null
                         },
-                        contentDescription = null,
+                        label = { Text(preset.label) },
                     )
                 }
-            },
-            textObfuscationMode = if (hideApiKey) {
-                TextObfuscationMode.Hidden
-            } else {
-                TextObfuscationMode.Visible
-            },
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = TabbedDialogPaddings.Horizontal, vertical = 4.dp),
-        )
-        if (activeEngine.supportsVision) {
-            CheckboxItem(
-                label = "Vision AI mode (read image & fix kanji OCR using your key)",
-                pref = prefs.autoTranslateVisionMode,
+            }
+        } else if (activeEngine == TranslateEngine.LOCAL_OLLAMA) {
+            ChipFlow {
+                LOCAL_LLM_PRESETS.forEach { preset ->
+                    SuggestionChip(
+                        onClick = {
+                            prefs.autoTranslateApiBaseUrl.set(preset.baseUrl)
+                            prefs.autoTranslateApiModel.set(preset.model)
+                            testResult = null
+                        },
+                        label = { Text(preset.label) },
+                    )
+                }
+            }
+        }
+
+        if (activeEngine.requiresUserApiKey) {
+            val apiKeyState = rememberTextFieldState(initialText = prefs.autoTranslateApiKey.get())
+            var hideApiKey by remember { mutableStateOf(true) }
+            LaunchedEffect(apiKeyState.text) {
+                prefs.autoTranslateApiKey.set(apiKeyState.text.toString().trim())
+            }
+            OutlinedSecureTextField(
+                state = apiKeyState,
+                label = { Text("Your ${activeEngine.label} API key") },
+                trailingIcon = {
+                    IconButton(onClick = { hideApiKey = !hideApiKey }) {
+                        Icon(
+                            imageVector = if (hideApiKey) {
+                                MaterialSymbols.RoundedFilled.Visibility
+                            } else {
+                                MaterialSymbols.RoundedFilled.VisibilityOff
+                            },
+                            contentDescription = null,
+                        )
+                    }
+                },
+                textObfuscationMode = if (hideApiKey) {
+                    TextObfuscationMode.Hidden
+                } else {
+                    TextObfuscationMode.Visible
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = TabbedDialogPaddings.Horizontal, vertical = 4.dp),
             )
         }
-        if (activeEngine == TranslateEngine.GEMINI || activeEngine == TranslateEngine.OPENAI) {
+
+        if (activeEngine.supportsVision) {
+            CheckboxItem(
+                label = "Vision AI mode (read image & fix kanji OCR)",
+                pref = prefs.autoTranslateVisionMode,
+            )
+            if (visionMode) {
+                CheckboxItem(
+                    label = "Smart hybrid (Vision only on dense/tricky pages)",
+                    pref = prefs.autoTranslateHybridVision,
+                )
+            }
+        }
+
+        if (
+            activeEngine == TranslateEngine.GEMINI ||
+            activeEngine == TranslateEngine.OPENAI ||
+            activeEngine == TranslateEngine.LOCAL_OLLAMA
+        ) {
             OutlinedTextField(
                 value = apiModel,
                 onValueChange = { prefs.autoTranslateApiModel.set(it.trim()) },
-                label = { Text("Model (optional)") },
+                label = {
+                    Text(
+                        if (activeEngine == TranslateEngine.LOCAL_OLLAMA) {
+                            "Local model (e.g. qwen2.5:7b)"
+                        } else {
+                            "Model (optional)"
+                        },
+                    )
+                },
                 singleLine = true,
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = TabbedDialogPaddings.Horizontal, vertical = 4.dp),
             )
         }
-        if (activeEngine == TranslateEngine.OPENAI || activeEngine == TranslateEngine.DEEPL) {
+
+        if (activeEngine.usesCustomEndpoint) {
             OutlinedTextField(
                 value = apiBaseUrl,
                 onValueChange = { prefs.autoTranslateApiBaseUrl.set(it.trim()) },
-                label = { Text("Custom base URL (optional)") },
+                label = {
+                    Text(
+                        if (activeEngine == TranslateEngine.LOCAL_OLLAMA) {
+                            "LAN endpoint (e.g. http://192.168.1.10:11434/v1)"
+                        } else {
+                            "Custom base URL (optional)"
+                        },
+                    )
+                },
                 singleLine = true,
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = TabbedDialogPaddings.Horizontal, vertical = 4.dp),
             )
         }
+
         OutlinedButton(
             enabled = !testingKey,
             onClick = {
@@ -247,7 +349,13 @@ internal fun ColumnScope.TranslateSettingsPage(
                 .fillMaxWidth()
                 .padding(horizontal = TabbedDialogPaddings.Horizontal, vertical = 4.dp),
         ) {
-            Text(if (testingKey) "Testing ${activeEngine.label} key…" else "Test API key")
+            Text(
+                when {
+                    testingKey -> "Testing ${activeEngine.label}…"
+                    activeEngine == TranslateEngine.LOCAL_OLLAMA -> "Test local LLM connection"
+                    else -> "Test API key"
+                },
+            )
         }
         val probe = testResult
         if (probe != null) {
@@ -271,7 +379,32 @@ internal fun ColumnScope.TranslateSettingsPage(
         }
     }
 
-    ChipSectionHeader("Character & term glossary (works on all engines)")
+    ChipSectionHeader("Dialogue tone")
+    ChipFlow {
+        TranslateTonePreset.entries.forEach { preset ->
+            FilterChip(
+                selected = toneId == preset.id,
+                onClick = { prefs.autoTranslateTonePreset.set(preset.id) },
+                label = { Text(preset.label) },
+            )
+        }
+    }
+
+    ChipSectionHeader("Sound effects (SFX)")
+    ChipFlow {
+        TranslateSfxMode.entries.forEach { mode ->
+            FilterChip(
+                selected = sfxModeId == mode.id,
+                onClick = {
+                    prefs.autoTranslateSfxMode.set(mode.id)
+                    prefs.autoTranslateFilterSfx.set(mode == TranslateSfxMode.SKIP)
+                },
+                label = { Text(mode.label) },
+            )
+        }
+    }
+
+    ChipSectionHeader("Character & term glossary (aliases: A|B=Name)")
     if (mangaId > 0L) {
         val seriesLabel = if (!mangaTitle.isNullOrBlank()) {
             "Series glossary (${mangaTitle.take(24)})"
@@ -285,7 +418,7 @@ internal fun ColumnScope.TranslateSettingsPage(
                 prefs.autoTranslateMangaGlossaries.set(nextJson)
             },
             label = { Text(seriesLabel) },
-            placeholder = { Text("五条悟=Gojo, 領域展開=Domain Expansion") },
+            placeholder = { Text("五条悟|五条先生=Gojo, 領域展開=Domain Expansion") },
             maxLines = 3,
             modifier = Modifier
                 .fillMaxWidth()
@@ -302,6 +435,25 @@ internal fun ColumnScope.TranslateSettingsPage(
             .fillMaxWidth()
             .padding(horizontal = TabbedDialogPaddings.Horizontal, vertical = 4.dp),
     )
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = TabbedDialogPaddings.Horizontal, vertical = 2.dp),
+    ) {
+        OutlinedButton(
+            onClick = onExportGlossaries,
+            modifier = Modifier.weight(1f),
+        ) {
+            Text("Export .json")
+        }
+        Spacer(modifier = Modifier.width(8.dp))
+        OutlinedButton(
+            onClick = onImportGlossaries,
+            modifier = Modifier.weight(1f),
+        ) {
+            Text("Import .json")
+        }
+    }
 
     ChipSectionHeader("Comic lettering font")
     ChipFlow {
@@ -313,9 +465,24 @@ internal fun ColumnScope.TranslateSettingsPage(
             )
         }
     }
+    if (fontId == TranslateFontStyle.CUSTOM.id || !hasCustomFont) {
+        OutlinedButton(
+            onClick = onImportCustomFont,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = TabbedDialogPaddings.Horizontal, vertical = 4.dp),
+        ) {
+            Text(
+                if (hasCustomFont) {
+                    "Replace custom .ttf / .otf font (loaded)"
+                } else {
+                    "Import custom .ttf / .otf comic font"
+                },
+            )
+        }
+    }
 
     CheckboxItem(label = "Strip Japanese furigana", pref = prefs.autoTranslateFilterFurigana)
-    CheckboxItem(label = "Skip stylized SFX", pref = prefs.autoTranslateFilterSfx)
     CheckboxItem(label = "2× small-text, dark-bubble & screentone OCR boost", pref = prefs.autoTranslateSmallTextBoost)
     CheckboxItem(label = "ALL-CAPS manga lettering", pref = prefs.autoTranslateAllCaps)
 
@@ -328,6 +495,32 @@ internal fun ColumnScope.TranslateSettingsPage(
         onChange = { prefs.autoTranslateFontScale.set(it) },
         pillColor = MaterialTheme.colorScheme.surfaceContainerHighest,
     )
+
+    ChipSectionHeader("Performance & storage")
+    CheckboxItem(
+        label = "Wi-Fi only background pre-translation & Vision AI",
+        pref = prefs.autoTranslateWifiOnlyPreload,
+    )
+    SliderItem(
+        value = cacheMaxMb.coerceIn(50, 1000),
+        valueRange = 50..1000,
+        steps = 18,
+        label = "Temp cache limit",
+        valueString = "$cacheMaxMb MB",
+        onChange = { prefs.autoTranslateCacheMaxMb.set(it) },
+        pillColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+    )
+    if (cacheStats != null) {
+        val tempMb = String.format(Locale.US, "%.1f", cacheStats.tempBytes / (1024f * 1024f))
+        val savedMb = String.format(Locale.US, "%.1f", cacheStats.savedBytes / (1024f * 1024f))
+        Text(
+            text = "Temp: $tempMb MB (${cacheStats.tempCount} pages) · " +
+                "Saved offline: $savedMb MB (${cacheStats.savedCount} pages)",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = TabbedDialogPaddings.Horizontal, vertical = 4.dp),
+        )
+    }
 
     if (effectiveEnabled) {
         OutlinedButton(
@@ -394,13 +587,24 @@ internal fun ColumnScope.TranslateSettingsPage(
         Text("Apply & refresh chapter")
     }
 
-    OutlinedButton(
-        onClick = onClearCacheAndReload,
+    Row(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = TabbedDialogPaddings.Horizontal, vertical = 2.dp),
     ) {
-        Text("Clear translation cache & re-translate")
+        OutlinedButton(
+            onClick = onClearTempCacheAndReload,
+            modifier = Modifier.weight(1f),
+        ) {
+            Text("Clear temp cache")
+        }
+        Spacer(modifier = Modifier.width(8.dp))
+        OutlinedButton(
+            onClick = onClearAllCacheAndReload,
+            modifier = Modifier.weight(1f),
+        ) {
+            Text("Clear all")
+        }
     }
 }
 

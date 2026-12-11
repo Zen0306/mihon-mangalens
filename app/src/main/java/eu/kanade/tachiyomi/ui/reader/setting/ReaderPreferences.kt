@@ -160,6 +160,17 @@ class ReaderPreferences(
     val autoTranslateMangaSettings: Preference<String> =
         preferenceStore.getString("mangalens_manga_settings_json", "{}")
 
+    val autoTranslateSfxMode: Preference<String> = preferenceStore.getString("mangalens_sfx_mode", "dict")
+
+    val autoTranslateTonePreset: Preference<String> = preferenceStore.getString("mangalens_tone_preset", "natural")
+
+    val autoTranslateHybridVision: Preference<Boolean> = preferenceStore.getBoolean("mangalens_hybrid_vision", true)
+
+    val autoTranslateCacheMaxMb: Preference<Int> = preferenceStore.getInt("mangalens_cache_max_mb", 160)
+
+    val autoTranslateWifiOnlyPreload: Preference<Boolean> =
+        preferenceStore.getBoolean("mangalens_wifi_only_preload", false)
+
     // endregion
 
     // region Split two-page spread

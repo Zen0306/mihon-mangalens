@@ -15,6 +15,7 @@ import androidx.compose.ui.window.DialogWindowProvider
 import eu.kanade.presentation.components.TabbedDialog
 import eu.kanade.presentation.components.TabbedDialogPaddings
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderSettingsViewModel
+import eu.kanade.tachiyomi.ui.reader.translate.CacheStorageStats
 import eu.kanade.tachiyomi.ui.reader.translate.ChapterTranslateProgress
 import eu.kanade.tachiyomi.ui.reader.translate.ReaderOcrAndTranslator
 import tachiyomi.i18n.MR
@@ -27,6 +28,8 @@ fun ReaderSettingsDialog(
     onHideMenus: () -> Unit,
     viewModel: ReaderSettingsViewModel,
     batchTranslateProgress: ChapterTranslateProgress? = null,
+    cacheStats: CacheStorageStats? = null,
+    hasCustomFont: Boolean = false,
     onApplyTranslateChanges: () -> Unit = {},
     onBatchTranslateChapter: () -> Unit = {},
     onExportChapterCbz: () -> Unit = {},
@@ -35,7 +38,11 @@ fun ReaderSettingsDialog(
     onTestApiKey: suspend (Long) -> ReaderOcrAndTranslator.ApiKeyTestResult = {
         ReaderOcrAndTranslator.ApiKeyTestResult(false, "Unavailable", 0L)
     },
-    onClearTranslateCache: () -> Unit = {},
+    onImportCustomFont: () -> Unit = {},
+    onExportGlossaries: () -> Unit = {},
+    onImportGlossaries: () -> Unit = {},
+    onClearTempTranslateCache: () -> Unit = {},
+    onClearAllTranslateCache: () -> Unit = {},
 ) {
     val tabTitles = listOf(
         stringResource(MR.strings.pref_category_reading_mode),
@@ -79,6 +86,8 @@ fun ReaderSettingsDialog(
                     3 -> TranslateSettingsPage(
                         viewModel = viewModel,
                         batchProgress = batchTranslateProgress,
+                        cacheStats = cacheStats,
+                        hasCustomFont = hasCustomFont,
                         onApplyAndReload = {
                             onApplyTranslateChanges()
                             onDismissRequest()
@@ -93,8 +102,16 @@ fun ReaderSettingsDialog(
                             onEditCurrentPageBubbles()
                         },
                         onTestApiKey = onTestApiKey,
-                        onClearCacheAndReload = {
-                            onClearTranslateCache()
+                        onImportCustomFont = onImportCustomFont,
+                        onExportGlossaries = onExportGlossaries,
+                        onImportGlossaries = onImportGlossaries,
+                        onClearTempCacheAndReload = {
+                            onClearTempTranslateCache()
+                            onDismissRequest()
+                            onShowMenus()
+                        },
+                        onClearAllCacheAndReload = {
+                            onClearAllTranslateCache()
                             onDismissRequest()
                             onShowMenus()
                         },

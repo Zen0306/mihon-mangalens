@@ -1,10 +1,19 @@
 package eu.kanade.tachiyomi.ui.reader.translate
 
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
+@Serializable
+data class GlossaryBackupBundle(
+    val version: Int = 1,
+    val globalGlossary: String = "",
+    val mangaGlossaries: Map<String, String> = emptyMap(),
+)
+
 /**
- * Parses global + per-manga glossaries and enforces character/term names across every
- * translation engine—including Free Online and Offline ML Kit—via sentinel token locking.
+ * Parses global + per-manga glossaries (including pipe-separated aliases like "五条悟|五条先生=Gojo"),
+ * enforces character/term names across every translation engine via sentinel token locking, and
+ * supports JSON backup/restore.
  */
 object ReaderGlossaryProcessor {
 
@@ -17,6 +26,11 @@ object ReaderGlossaryProcessor {
         val texts: List<String>,
         val tokens: Map<Int, String>,
     )
+
+    private val json = Json {
+        ignoreUnknownKeys = true
+        prettyPrint = true
+    }
 
     private val ENTRY_SPLIT_REGEX = Regex("[\\r\\n,;]+")
     private val PAIR_SPLIT_REGEX = Regex("\\s*(?:=>|->|=|:|＝|：)\\s*")
@@ -33,9 +47,7 @@ object ReaderGlossaryProcessor {
 
     /**
      * Merges [globalGlossary] and [mangaGlossary], giving [mangaGlossary] priority on duplicate keys.
-     * When [includeHonorificDefaults] is true, adds common Japanese manga titles at lowest priority
-     * so even Free Online preserves them unless overridden by the user.
-     * Results are sorted longest-source-first so full names lock before partial matches.
+     * Supports pipe-separated aliases ("五条悟|五条先生=Gojo") and sorts longest-source-first.
      */
     fun parseEntries(
         globalGlossary: String,
@@ -55,15 +67,20 @@ object ReaderGlossaryProcessor {
 
     private fun parseRaw(raw: String): List<GlossaryEntry> {
         if (raw.isBlank()) return emptyList()
-        return raw.split(ENTRY_SPLIT_REGEX).mapNotNull { chunk ->
+        val out = ArrayList<GlossaryEntry>()
+        for (chunk in raw.split(ENTRY_SPLIT_REGEX)) {
             val trimmed = chunk.trim()
-            if (trimmed.isEmpty() || trimmed.startsWith("#")) return@mapNotNull null
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) continue
             val parts = trimmed.split(PAIR_SPLIT_REGEX, limit = 2)
-            if (parts.size != 2) return@mapNotNull null
-            val src = parts[0].trim()
+            if (parts.size != 2) continue
             val dst = parts[1].trim()
-            if (src.isEmpty() || dst.isEmpty()) null else GlossaryEntry(src, dst)
+            if (dst.isEmpty()) continue
+            for (alias in parts[0].split('|')) {
+                val src = alias.trim()
+                if (src.isNotEmpty()) out.add(GlossaryEntry(src, dst))
+            }
         }
+        return out
     }
 
     /**
@@ -130,21 +147,21 @@ object ReaderGlossaryProcessor {
 
     fun formatForPrompt(entries: List<GlossaryEntry>): String {
         if (entries.isEmpty()) return ""
-        return entries.take(36).joinToString(", ") { "${it.source}=${it.target}" }
+        return entries.take(40).joinToString(", ") { "${it.source}=${it.target}" }
     }
 
-    fun readMangaGlossary(json: String, mangaId: Long): String {
-        if (mangaId <= 0L || json.isBlank()) return ""
+    fun readMangaGlossary(jsonRaw: String, mangaId: Long): String {
+        if (mangaId <= 0L || jsonRaw.isBlank()) return ""
         return runCatching {
-            val map = kotlinx.serialization.json.Json.decodeFromString<Map<String, String>>(json)
+            val map = json.decodeFromString<Map<String, String>>(jsonRaw)
             map[mangaId.toString()].orEmpty()
         }.getOrDefault("")
     }
 
-    fun writeMangaGlossary(json: String, mangaId: Long, value: String): String {
-        if (mangaId <= 0L) return json
+    fun writeMangaGlossary(jsonRaw: String, mangaId: Long, value: String): String {
+        if (mangaId <= 0L) return jsonRaw
         val current = runCatching {
-            kotlinx.serialization.json.Json.decodeFromString<Map<String, String>>(json.ifBlank { "{}" })
+            json.decodeFromString<Map<String, String>>(jsonRaw.ifBlank { "{}" })
         }.getOrDefault(emptyMap()).toMutableMap()
         val key = mangaId.toString()
         val trimmed = value.trim()
@@ -153,6 +170,17 @@ object ReaderGlossaryProcessor {
         } else {
             current[key] = trimmed
         }
-        return kotlinx.serialization.json.Json.encodeToString(current)
+        return json.encodeToString(current)
     }
+
+    fun exportBackupJson(globalGlossary: String, mangaGlossariesJson: String): String {
+        val map = runCatching {
+            json.decodeFromString<Map<String, String>>(mangaGlossariesJson.ifBlank { "{}" })
+        }.getOrDefault(emptyMap())
+        return json.encodeToString(GlossaryBackupBundle(1, globalGlossary, map))
+    }
+
+    fun importBackupJson(rawBackup: String): GlossaryBackupBundle? = runCatching {
+        json.decodeFromString<GlossaryBackupBundle>(rawBackup)
+    }.getOrNull()
 }

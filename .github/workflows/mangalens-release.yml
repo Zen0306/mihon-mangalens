@@ -63,11 +63,10 @@ jobs:
 
           ### Highlights
           - **Installs side-by-side** with official Mihon (\`app.mihon.mangalens\`) — restore your \`.tachibk\` backup right in!
-          - **Per-Manga Auto-Translate & Language Memory**: Turning Translate ON for a Japanese raw manga keeps it OFF on English manga automatically, and remembers JP / KR / ZH / Auto per series
-          - **100% Free out of the box**: 3-tier resilient Free Online (\`translate.googleapis.com\` → \`clients5.google.com\` → \`lingva.ml\`) + Japanese honorific protection + on-device Play Services ML Kit OCR + built-in **Offline ML Kit** fallback + **real Auto language detection**
-          - **User-provided API keys (BYO key) + 1-Tap API Key Tester**: Optional **Gemini Flash**, **OpenAI-Compatible**, and **DeepL** engines (plus **Vision AI Mode**) with instant connection & latency verification
-          - **Clean Broken-Outline Bubbles + Zero Leftover Furigana + Artwork Hallucination Filter**: Soft-feathered open-bubble cleaner, full eroded interior furigana wipe, dark-bubble OCR inversion at all sizes, oval comic typesetting, and automatic filtering of stray 1-char artwork/clothing OCR glitches
-          - **Long-Press Bubble Editor + Export Translated Chapter (.cbz)**: Edit any bubble with ~40 ms instant redraw, quick-lock terms into the series glossary, pre-translate offline, or export a clean \`.cbz\` directly to \`Downloads/MihonLens/\`"
+          - **Massive Speed & RAM Overhaul**: Persistent OkHttp HTTP/2 connection pooling, **dirty-rect ROI bubble redrawing** (5–10× less RAM & CPU on long webtoons), parallel tile & small-bubble OCR, `<0.5 ms` blank/spacer skip, **WebP Lossy (Q88)** cache (35–50% smaller storage), content-hash deduplication across mirrors, directional lookahead, thermal/battery throttling, Wi-Fi-only guard, and automatic idle ML Kit cleanup
+          - **Smarter Manga OCR & Typesetting**: Per-column vertical Japanese strip slicing, dual-pass normal/inverted consensus on mid-grey bubbles, 1–2 px anti-leak border closing, figure-8 double-bubble waist splitting, chromatic text ink preservation, optical vertical centering, **90+ JP/KR SFX Dictionary**, and **custom \`.ttf\`/\`.otf\` comic font import**
+          - **100% Free & Local-First + BYO Key Power**: Free Online 3-tier + Offline ML Kit + **Local LLM (Ollama / LM Studio LAN)** with zero API key needed, plus **OpenRouter / Groq / DeepSeek** quick presets, **Selective Hybrid Vision AI** (~55% API quota savings), 5 dialogue tone presets, pipe-alias glossaries (\`A|B=Name\`), and JSON glossary backup/restore
+          - **Full Mihon Workflow Integration**: Multi-select **"Translate" action in Manga Details** with Android progress notifications, **Translated Save / Share / Copy** in the reader, Long-Press Bubble Editor + \`.cbz\` export, and hardware keyboard shortcuts (\`T\` toggle translate, \`R\` raw peek, \`E\` edit bubbles)"
 
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
             gh release upload "$TAG_NAME" release-apks/*.apk --clobber

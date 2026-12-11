@@ -115,4 +115,27 @@ class ReaderBubbleMergerTest {
         merged shouldHaveSize 1
         merged.first().text shouldBe "大丈夫か"
     }
+
+    @Test
+    fun `keeps curated SFX tagged as isSfx in DICTIONARY mode while dropping unknown oversized katakana`() {
+        val elements = listOf(
+            ReaderOcrElement("ゴゴゴ", left = 100, top = 100, right = 180, bottom = 320),
+            ReaderOcrElement("ゾビャ", left = 100, top = 700, right = 180, bottom = 920),
+            ReaderOcrElement("逃げるぞ", left = 600, top = 200, right = 636, bottom = 330),
+        )
+
+        val merged = ReaderBubbleMerger.merge(
+            rawElements = elements,
+            sourceLang = TranslateSourceLang.JAPANESE,
+            imageWidth = 1000,
+            imageHeight = 1500,
+            filterFurigana = true,
+            filterSfx = false,
+            sfxMode = TranslateSfxMode.DICTIONARY,
+        )
+
+        merged shouldHaveSize 2
+        merged.first { it.text == "ゴゴゴ" }.isSfx shouldBe true
+        merged.first { it.text == "逃げるぞ" }.isSfx shouldBe false
+    }
 }

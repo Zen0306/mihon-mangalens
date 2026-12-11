@@ -46,6 +46,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -111,6 +112,7 @@ import eu.kanade.tachiyomi.ui.reader.setting.ReaderPreferences
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderSettingsViewModel
 import eu.kanade.tachiyomi.ui.reader.setting.ReadingMode
 import eu.kanade.tachiyomi.ui.reader.translate.PageTranslationMetadata
+import eu.kanade.tachiyomi.ui.reader.translate.ReaderBubbleRedrawer
 import eu.kanade.tachiyomi.ui.reader.translate.ReaderGlossaryProcessor
 import eu.kanade.tachiyomi.ui.reader.translate.ReaderPageTranslator
 import eu.kanade.tachiyomi.ui.reader.translate.TranslateSourceLang
@@ -199,6 +201,8 @@ class ReaderActivity : BaseActivity() {
 
     /** Whether the key being released was held, and so has scrolled already. */
     private var isKeyHeld = false
+
+    private val bubbleEditorTargetFlow = MutableStateFlow<Pair<ReaderPage, PageTranslationMetadata>?>(null)
 
     /**
      * Called when the activity is created. Initializes the presenter and configuration.
@@ -380,18 +384,61 @@ class ReaderActivity : BaseActivity() {
                 )
             }
 
-            var bubbleEditorTarget by remember { mutableStateOf<Pair<ReaderPage, PageTranslationMetadata>?>(null) }
+            val bubbleEditorTarget by bubbleEditorTargetFlow.collectAsState()
+            var customFontTick by remember { mutableIntStateOf(0) }
+            var cacheStatsTick by remember { mutableIntStateOf(0) }
+
+            val pickCustomFontLauncher =
+                rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+                    if (uri == null) return@rememberLauncherForActivityResult
+                    lifecycleScope.launch {
+                        val ok = pageTranslator.importCustomFont(uri)
+                        customFontTick++
+                        menuToggleToast?.cancel()
+                        if (ok) {
+                            menuToggleToast = toast("Custom comic font loaded!")
+                            pageTranslator.resetPeekRaw()
+                            viewModel.reloadForTranslationChange()
+                        } else {
+                            menuToggleToast = toast("Could not load font (select a valid .ttf or .otf file)")
+                        }
+                    }
+                }
+
+            val pickGlossaryLauncher =
+                rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+                    if (uri == null) return@rememberLauncherForActivityResult
+                    lifecycleScope.launch {
+                        val imported = pageTranslator.importGlossariesFromUri(uri)
+                        menuToggleToast?.cancel()
+                        if (imported > 0) {
+                            menuToggleToast = toast("Imported $imported glossary section(s)")
+                            pageTranslator.resetPeekRaw()
+                            viewModel.reloadForTranslationChange()
+                        } else {
+                            menuToggleToast = toast("Could not import glossary JSON")
+                        }
+                    }
+                }
 
             val onDismissRequest = viewModel::closeDialog
             when (val dialog = state.dialog) {
                 is ReaderViewModel.Dialog.Settings -> {
                     val batchProgress by pageTranslator.batchProgress.collectAsState()
+                    val cacheStats = remember(cacheStatsTick, batchProgress?.done) {
+                        pageTranslator.getCacheStats()
+                    }
+                    val hasCustomFont = remember(customFontTick) {
+                        ReaderBubbleRedrawer.hasCustomFont(this@ReaderActivity)
+                    }
                     ReaderSettingsDialog(
                         onDismissRequest = onDismissRequest,
                         onShowMenus = { setMenuVisibility(true) },
                         onHideMenus = { setMenuVisibility(false) },
                         viewModel = settingsViewModel,
                         batchTranslateProgress = batchProgress,
+                        cacheStats = cacheStats,
+                        hasCustomFont = hasCustomFont,
                         onApplyTranslateChanges = {
                             pageTranslator.resetPeekRaw()
                             viewModel.reloadForTranslationChange()
@@ -406,6 +453,7 @@ class ReaderActivity : BaseActivity() {
                                     chapterName = curr.chapter.name,
                                     nextChapterPages = nextPages,
                                     onComplete = {
+                                        cacheStatsTick++
                                         viewModel.reloadForTranslationChange()
                                         menuToggleToast?.cancel()
                                         val count = pages.size + (nextPages?.size ?: 0)
@@ -445,28 +493,53 @@ class ReaderActivity : BaseActivity() {
                             pageTranslator.cancelBatchTranslate()
                         },
                         onEditCurrentPageBubbles = {
-                            val pages = state.viewerChapters?.currChapter?.pages
-                            val idx = (state.currentPage - 1).coerceAtLeast(0)
-                            val targetPage = pages?.getOrNull(idx)
-                            if (targetPage != null) {
-                                lifecycleScope.launch {
-                                    val meta = pageTranslator.loadPageMetadata(targetPage)
-                                    if (meta != null && meta.bubbles.isNotEmpty()) {
-                                        bubbleEditorTarget = targetPage to meta
-                                    } else {
-                                        menuToggleToast?.cancel()
-                                        menuToggleToast = toast("No translated bubbles saved on this page yet")
-                                    }
-                                }
-                            }
+                            openBubbleEditorForCurrentPage()
                         },
                         onTestApiKey = { id ->
                             pageTranslator.testCurrentApiKey(id)
                         },
-                        onClearTranslateCache = {
-                            pageTranslator.clearCache(includePermanentSaved = true)
+                        onImportCustomFont = {
+                            pickCustomFontLauncher.launch(
+                                arrayOf(
+                                    "font/*",
+                                    "application/x-font-ttf",
+                                    "application/x-font-otf",
+                                    "application/octet-stream",
+                                    "*/*",
+                                ),
+                            )
+                        },
+                        onExportGlossaries = {
+                            lifecycleScope.launch {
+                                val savedPath = pageTranslator.exportGlossariesToDownloads()
+                                menuToggleToast?.cancel()
+                                menuToggleToast = toast(
+                                    if (savedPath != null) {
+                                        "Exported glossaries to $savedPath"
+                                    } else {
+                                        "Could not export glossaries"
+                                    },
+                                )
+                            }
+                        },
+                        onImportGlossaries = {
+                            pickGlossaryLauncher.launch(arrayOf("application/json", "text/*", "*/*"))
+                        },
+                        onClearTempTranslateCache = {
+                            pageTranslator.clearCache(includePermanentSaved = false)
+                            cacheStatsTick++
                             pageTranslator.resetPeekRaw()
                             viewModel.reloadForTranslationChange()
+                            menuToggleToast?.cancel()
+                            menuToggleToast = toast("Cleared temp cache (offline chapters kept)")
+                        },
+                        onClearAllTranslateCache = {
+                            pageTranslator.clearCache(includePermanentSaved = true)
+                            cacheStatsTick++
+                            pageTranslator.resetPeekRaw()
+                            viewModel.reloadForTranslationChange()
+                            menuToggleToast?.cancel()
+                            menuToggleToast = toast("Cleared all translation cache")
                         },
                     )
                 }
@@ -517,7 +590,7 @@ class ReaderActivity : BaseActivity() {
                             lifecycleScope.launch {
                                 val meta = pageTranslator.loadPageMetadata(targetPage)
                                 if (meta != null && meta.bubbles.isNotEmpty()) {
-                                    bubbleEditorTarget = targetPage to meta
+                                    bubbleEditorTargetFlow.value = targetPage to meta
                                 } else {
                                     menuToggleToast?.cancel()
                                     menuToggleToast = toast("No translated bubbles saved on this page yet")
@@ -542,9 +615,9 @@ class ReaderActivity : BaseActivity() {
                 BubbleEditorDialog(
                     metadata = meta,
                     mangaTitle = state.manga?.title,
-                    onDismissRequest = { bubbleEditorTarget = null },
+                    onDismissRequest = { bubbleEditorTargetFlow.value = null },
                     onApplyEdits = { editedRecords ->
-                        bubbleEditorTarget = null
+                        bubbleEditorTargetFlow.value = null
                         pageTranslator.applyBubbleEdits(targetPage, editedRecords) { ok ->
                             if (ok) {
                                 viewModel.reloadForTranslationChange()
@@ -557,7 +630,7 @@ class ReaderActivity : BaseActivity() {
                         }
                     },
                     onRetranslatePage = {
-                        bubbleEditorTarget = null
+                        bubbleEditorTargetFlow.value = null
                         pageTranslator.retranslateSinglePage(targetPage) {
                             viewModel.reloadForTranslationChange()
                             menuToggleToast?.cancel()
@@ -664,6 +737,29 @@ class ReaderActivity : BaseActivity() {
         viewModel.saveHistory()
         isAutoScrolling = false
         super.onPause()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (::pageTranslator.isInitialized) {
+            pageTranslator.releaseIdleResources()
+        }
+    }
+
+    private fun openBubbleEditorForCurrentPage() {
+        val state = viewModel.state.value
+        val pages = state.viewerChapters?.currChapter?.pages
+        val idx = (state.currentPage - 1).coerceAtLeast(0)
+        val targetPage = pages?.getOrNull(idx) ?: return
+        lifecycleScope.launch {
+            val meta = pageTranslator.loadPageMetadata(targetPage)
+            if (meta != null && meta.bubbles.isNotEmpty()) {
+                bubbleEditorTargetFlow.value = targetPage to meta
+            } else {
+                menuToggleToast?.cancel()
+                menuToggleToast = toast("No translated bubbles saved on this page yet")
+            }
+        }
     }
 
     /**
@@ -824,6 +920,30 @@ class ReaderActivity : BaseActivity() {
                 if (isUp) {
                     isAutoScrolling = false
                     loadPreviousChapter()
+                }
+                return true
+            }
+            Key.T -> {
+                if (isUp) {
+                    val enabled = viewModel.toggleAutoTranslate()
+                    pageTranslator.resetPeekRaw()
+                    menuToggleToast?.cancel()
+                    menuToggleToast = toast(if (enabled) "Auto-Translate ON" else "Auto-Translate OFF")
+                }
+                return true
+            }
+            Key.R -> {
+                if (isUp) {
+                    val peeking = pageTranslator.togglePeekRaw()
+                    viewModel.reloadForTranslationChange()
+                    menuToggleToast?.cancel()
+                    menuToggleToast = toast(if (peeking) "Peeking original raw page" else "Showing translated page")
+                }
+                return true
+            }
+            Key.E -> {
+                if (isUp) {
+                    openBubbleEditorForCurrentPage()
                 }
                 return true
             }

@@ -45,6 +45,7 @@ import eu.kanade.tachiyomi.ui.reader.model.ViewerChapters
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderOrientation
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderPreferences
 import eu.kanade.tachiyomi.ui.reader.setting.ReadingMode
+import eu.kanade.tachiyomi.ui.reader.translate.ReaderPageTranslator
 import eu.kanade.tachiyomi.util.chapter.filterDownloaded
 import eu.kanade.tachiyomi.util.chapter.removeDuplicates
 import eu.kanade.tachiyomi.util.editCover
@@ -127,6 +128,7 @@ class ReaderViewModel(
     private val coverCache: CoverCache,
     private val chapterCache: ChapterCache,
     private val downloadCache: DownloadCache,
+    private val pageTranslator: ReaderPageTranslator,
 ) : ViewModel() {
 
     @AssistedFactory
@@ -994,12 +996,14 @@ class ReaderViewModel(
         }
 
         // The save and its notification outlive the reader, the result event doesn't
+        val translatedFile = pageTranslator.findTranslatedImageFile(page)
+        val streamProvider = translatedFile?.let { file -> { file.inputStream() } } ?: page.stream!!
         viewModelScope.launch {
             val result = appScope.async {
                 try {
                     val uri = imageSaver.save(
                         image = Image.Page(
-                            inputStream = page.stream!!,
+                            inputStream = streamProvider,
                             name = filename,
                             location = Location.Pictures.create(relativePath),
                         ),
@@ -1030,13 +1034,15 @@ class ReaderViewModel(
         val destDir = context.cacheImageDir
 
         val filename = generateFilename(manga, page)
+        val translatedFile = pageTranslator.findTranslatedImageFile(page)
+        val streamProvider = translatedFile?.let { file -> { file.inputStream() } } ?: page.stream!!
 
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 destDir.deleteRecursively()
                 val uri = imageSaver.save(
                     image = Image.Page(
-                        inputStream = page.stream!!,
+                        inputStream = streamProvider,
                         name = filename,
                         location = Location.Cache,
                     ),
