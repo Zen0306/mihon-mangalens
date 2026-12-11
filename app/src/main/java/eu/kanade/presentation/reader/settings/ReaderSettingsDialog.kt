@@ -35,6 +35,8 @@ fun ReaderSettingsDialog(
     onExportChapterCbz: () -> Unit = {},
     onCancelBatchTranslate: () -> Unit = {},
     onEditCurrentPageBubbles: () -> Unit = {},
+    onCompareCurrentPage: () -> Unit = {},
+    onAutoDetectGlossary: suspend () -> Int = { 0 },
     onTestApiKey: suspend (Long) -> ReaderOcrAndTranslator.ApiKeyTestResult = {
         ReaderOcrAndTranslator.ApiKeyTestResult(false, "Unavailable", 0L)
     },
@@ -101,6 +103,12 @@ fun ReaderSettingsDialog(
                             onShowMenus()
                             onEditCurrentPageBubbles()
                         },
+                        onCompareCurrentPage = {
+                            onDismissRequest()
+                            onShowMenus()
+                            onCompareCurrentPage()
+                        },
+                        onAutoDetectGlossary = onAutoDetectGlossary,
                         onTestApiKey = onTestApiKey,
                         onImportCustomFont = onImportCustomFont,
                         onExportGlossaries = onExportGlossaries,

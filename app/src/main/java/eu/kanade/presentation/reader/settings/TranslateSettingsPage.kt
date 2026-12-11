@@ -72,6 +72,7 @@ private val OPENAI_PRESETS = listOf(
 private val LOCAL_LLM_PRESETS = listOf(
     ProviderPreset("Ollama LAN", "http://192.168.1.100:11434/v1", "qwen2.5:7b"),
     ProviderPreset("LM Studio LAN", "http://192.168.1.100:1234/v1", "local-model"),
+    ProviderPreset("Sugoi / Kotoba LAN", "http://192.168.1.100:14366/v1", "sugoi-v4"),
 )
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -86,6 +87,8 @@ internal fun ColumnScope.TranslateSettingsPage(
     onExportChapterCbz: () -> Unit,
     onCancelBatchTranslate: () -> Unit,
     onEditCurrentPageBubbles: () -> Unit,
+    onCompareCurrentPage: () -> Unit,
+    onAutoDetectGlossary: suspend () -> Int,
     onTestApiKey: suspend (Long) -> ReaderOcrAndTranslator.ApiKeyTestResult,
     onImportCustomFont: () -> Unit,
     onExportGlossaries: () -> Unit,
@@ -105,11 +108,12 @@ internal fun ColumnScope.TranslateSettingsPage(
     val globalSourceCode by prefs.autoTranslateSourceLang.collectAsState()
     val targetCode by prefs.autoTranslateTargetLang.collectAsState()
     val engineId by prefs.autoTranslateEngine.collectAsState()
-    val fontId by prefs.autoTranslateFontStyle.collectAsState()
+    val globalFontId by prefs.autoTranslateFontStyle.collectAsState()
     val fontScale by prefs.autoTranslateFontScale.collectAsState()
     val honorificId by prefs.autoTranslateHonorifics.collectAsState()
-    val toneId by prefs.autoTranslateTonePreset.collectAsState()
-    val sfxModeId by prefs.autoTranslateSfxMode.collectAsState()
+    val globalToneId by prefs.autoTranslateTonePreset.collectAsState()
+    val globalSfxModeId by prefs.autoTranslateSfxMode.collectAsState()
+    val globalAllCaps by prefs.autoTranslateAllCaps.collectAsState()
     val visionMode by prefs.autoTranslateVisionMode.collectAsState()
     val cacheMaxMb by prefs.autoTranslateCacheMaxMb.collectAsState()
     val apiModel by prefs.autoTranslateApiModel.collectAsState()
@@ -123,14 +127,31 @@ internal fun ColumnScope.TranslateSettingsPage(
     val effectiveSource = remember(perMangaMode, globalSourceCode, mangaSettingsJson, mangaId) {
         ReaderMangaSettingsStore.resolveSourceLang(perMangaMode, globalSourceCode, mangaSettingsJson, mangaId)
     }
+    val effectiveTone = remember(perMangaMode, globalToneId, mangaSettingsJson, mangaId) {
+        ReaderMangaSettingsStore.resolveTonePreset(perMangaMode, globalToneId, mangaSettingsJson, mangaId)
+    }
+    val effectiveSfxMode = remember(perMangaMode, globalSfxModeId, mangaSettingsJson, mangaId) {
+        ReaderMangaSettingsStore.resolveSfxMode(perMangaMode, globalSfxModeId, mangaSettingsJson, mangaId)
+    }
+    val effectiveFont = remember(perMangaMode, globalFontId, mangaSettingsJson, mangaId) {
+        ReaderMangaSettingsStore.resolveFontStyle(perMangaMode, globalFontId, mangaSettingsJson, mangaId)
+    }
+    val effectiveAllCaps = remember(perMangaMode, globalAllCaps, mangaSettingsJson, mangaId) {
+        ReaderMangaSettingsStore.resolveAllCaps(perMangaMode, globalAllCaps, mangaSettingsJson, mangaId)
+    }
 
     val activeEngine = TranslateEngine.fromId(engineId)
+    val isLlmEngine = activeEngine == TranslateEngine.GEMINI ||
+        activeEngine == TranslateEngine.OPENAI ||
+        activeEngine == TranslateEngine.LOCAL_OLLAMA
     val seriesGlossary = remember(allMangaGlossaries, mangaId) {
         ReaderGlossaryProcessor.readMangaGlossary(allMangaGlossaries, mangaId)
     }
 
     var testingKey by remember { mutableStateOf(false) }
     var testResult by remember { mutableStateOf<ReaderOcrAndTranslator.ApiKeyTestResult?>(null) }
+    var extractingGlossary by remember { mutableStateOf(false) }
+    var glossaryExtractNotice by remember { mutableStateOf<String?>(null) }
 
     CheckboxItem(
         label = if (perMangaMode && !mangaTitle.isNullOrBlank()) {
@@ -153,13 +174,13 @@ internal fun ColumnScope.TranslateSettingsPage(
     )
 
     CheckboxItem(
-        label = "Remember ON/OFF & source language per manga",
+        label = "Remember ON/OFF, language & style profile per manga",
         pref = prefs.autoTranslatePerMangaMode,
     )
 
-    ChipSectionHeader(
-        if (perMangaMode && mangaId > 0L) "Source language (this series)" else "Source language",
-    )
+    val seriesSuffix = if (perMangaMode && mangaId > 0L) " (this series)" else ""
+
+    ChipSectionHeader("Source language$seriesSuffix")
     ChipFlow {
         TranslateSourceLang.entries.forEach { lang ->
             FilterChip(
@@ -206,12 +227,16 @@ internal fun ColumnScope.TranslateSettingsPage(
 
     if (activeEngine.requiresUserApiKey || activeEngine == TranslateEngine.LOCAL_OLLAMA) {
         Text(
-            text = if (activeEngine == TranslateEngine.LOCAL_OLLAMA) {
-                "Connects to Ollama or LM Studio on your PC/LAN (100% free & private, no API key required). " +
-                    "Falls back to Free Online if unreachable."
-            } else {
-                "Provide your own ${activeEngine.label} API key (stored only on your device). " +
-                    "Falls back to Free Online if blank."
+            text = when (activeEngine) {
+                TranslateEngine.LOCAL_OLLAMA ->
+                    "Connects to Ollama, LM Studio, or Sugoi/Kotoba on your PC/LAN " +
+                        "(free & private, no key required). Falls back to Free Online if unreachable."
+                TranslateEngine.DEEPL ->
+                    "Provide your DeepL API key — OR tap DeepLX LAN below to use a free " +
+                        "self-hosted LAN server with no key."
+                else ->
+                    "Provide your own ${activeEngine.label} API key (stored only on your device). " +
+                        "Falls back to Free Online if blank."
             },
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -243,6 +268,23 @@ internal fun ColumnScope.TranslateSettingsPage(
                         label = { Text(preset.label) },
                     )
                 }
+            }
+        } else if (activeEngine == TranslateEngine.DEEPL) {
+            ChipFlow {
+                SuggestionChip(
+                    onClick = {
+                        prefs.autoTranslateApiBaseUrl.set("http://192.168.1.100:1188/translate")
+                        testResult = null
+                    },
+                    label = { Text("DeepLX LAN (no key)") },
+                )
+                SuggestionChip(
+                    onClick = {
+                        prefs.autoTranslateApiBaseUrl.set("")
+                        testResult = null
+                    },
+                    label = { Text("Official DeepL") },
+                )
             }
         }
 
@@ -285,17 +327,13 @@ internal fun ColumnScope.TranslateSettingsPage(
             )
             if (visionMode) {
                 CheckboxItem(
-                    label = "Smart hybrid (Vision only on dense/tricky pages)",
+                    label = "Smart hybrid (Vision only on dense/tricky/garbled pages)",
                     pref = prefs.autoTranslateHybridVision,
                 )
             }
         }
 
-        if (
-            activeEngine == TranslateEngine.GEMINI ||
-            activeEngine == TranslateEngine.OPENAI ||
-            activeEngine == TranslateEngine.LOCAL_OLLAMA
-        ) {
+        if (isLlmEngine) {
             OutlinedTextField(
                 value = apiModel,
                 onValueChange = { prefs.autoTranslateApiModel.set(it.trim()) },
@@ -353,7 +391,7 @@ internal fun ColumnScope.TranslateSettingsPage(
                 when {
                     testingKey -> "Testing ${activeEngine.label}…"
                     activeEngine == TranslateEngine.LOCAL_OLLAMA -> "Test local LLM connection"
-                    else -> "Test API key"
+                    else -> "Test connection / API key"
                 },
             )
         }
@@ -379,25 +417,41 @@ internal fun ColumnScope.TranslateSettingsPage(
         }
     }
 
-    ChipSectionHeader("Dialogue tone")
+    ChipSectionHeader("Dialogue tone$seriesSuffix")
     ChipFlow {
         TranslateTonePreset.entries.forEach { preset ->
             FilterChip(
-                selected = toneId == preset.id,
-                onClick = { prefs.autoTranslateTonePreset.set(preset.id) },
+                selected = effectiveTone.id == preset.id,
+                onClick = {
+                    if (perMangaMode && mangaId > 0L) {
+                        val updated = ReaderMangaSettingsStore.write(mangaSettingsJson, mangaId) {
+                            it.copy(tonePresetId = preset.id)
+                        }
+                        prefs.autoTranslateMangaSettings.set(updated)
+                    } else {
+                        prefs.autoTranslateTonePreset.set(preset.id)
+                    }
+                },
                 label = { Text(preset.label) },
             )
         }
     }
 
-    ChipSectionHeader("Sound effects (SFX)")
+    ChipSectionHeader("Sound effects (SFX)$seriesSuffix")
     ChipFlow {
         TranslateSfxMode.entries.forEach { mode ->
             FilterChip(
-                selected = sfxModeId == mode.id,
+                selected = effectiveSfxMode.id == mode.id,
                 onClick = {
-                    prefs.autoTranslateSfxMode.set(mode.id)
-                    prefs.autoTranslateFilterSfx.set(mode == TranslateSfxMode.SKIP)
+                    if (perMangaMode && mangaId > 0L) {
+                        val updated = ReaderMangaSettingsStore.write(mangaSettingsJson, mangaId) {
+                            it.copy(sfxModeId = mode.id)
+                        }
+                        prefs.autoTranslateMangaSettings.set(updated)
+                    } else {
+                        prefs.autoTranslateSfxMode.set(mode.id)
+                        prefs.autoTranslateFilterSfx.set(mode == TranslateSfxMode.SKIP)
+                    }
                 },
                 label = { Text(mode.label) },
             )
@@ -424,6 +478,37 @@ internal fun ColumnScope.TranslateSettingsPage(
                 .fillMaxWidth()
                 .padding(horizontal = TabbedDialogPaddings.Horizontal, vertical = 4.dp),
         )
+        if (isLlmEngine) {
+            OutlinedButton(
+                enabled = !extractingGlossary,
+                onClick = {
+                    extractingGlossary = true
+                    glossaryExtractNotice = null
+                    scope.launch {
+                        val added = onAutoDetectGlossary()
+                        glossaryExtractNotice = if (added > 0) {
+                            "Added $added character/term entries to series glossary!"
+                        } else {
+                            "No new character names detected (check LLM key/connection)"
+                        }
+                        extractingGlossary = false
+                    }
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = TabbedDialogPaddings.Horizontal, vertical = 2.dp),
+            ) {
+                Text(if (extractingGlossary) "Scanning chapter for names…" else "Auto-detect character names (LLM)")
+            }
+            glossaryExtractNotice?.let { msg ->
+                Text(
+                    text = msg,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(horizontal = TabbedDialogPaddings.Horizontal, vertical = 2.dp),
+                )
+            }
+        }
     }
     OutlinedTextField(
         value = globalGlossary,
@@ -455,17 +540,26 @@ internal fun ColumnScope.TranslateSettingsPage(
         }
     }
 
-    ChipSectionHeader("Comic lettering font")
+    ChipSectionHeader("Comic lettering font$seriesSuffix")
     ChipFlow {
         TranslateFontStyle.entries.forEach { style ->
             FilterChip(
-                selected = fontId == style.id,
-                onClick = { prefs.autoTranslateFontStyle.set(style.id) },
+                selected = effectiveFont.id == style.id,
+                onClick = {
+                    if (perMangaMode && mangaId > 0L) {
+                        val updated = ReaderMangaSettingsStore.write(mangaSettingsJson, mangaId) {
+                            it.copy(fontStyleId = style.id)
+                        }
+                        prefs.autoTranslateMangaSettings.set(updated)
+                    } else {
+                        prefs.autoTranslateFontStyle.set(style.id)
+                    }
+                },
                 label = { Text(style.label) },
             )
         }
     }
-    if (fontId == TranslateFontStyle.CUSTOM.id || !hasCustomFont) {
+    if (effectiveFont == TranslateFontStyle.CUSTOM || !hasCustomFont) {
         OutlinedButton(
             onClick = onImportCustomFont,
             modifier = Modifier
@@ -483,8 +577,22 @@ internal fun ColumnScope.TranslateSettingsPage(
     }
 
     CheckboxItem(label = "Strip Japanese furigana", pref = prefs.autoTranslateFilterFurigana)
-    CheckboxItem(label = "2× small-text, dark-bubble & screentone OCR boost", pref = prefs.autoTranslateSmallTextBoost)
-    CheckboxItem(label = "ALL-CAPS manga lettering", pref = prefs.autoTranslateAllCaps)
+    CheckboxItem(label = "2× small-text, dark-bubble & rotated OCR boost", pref = prefs.autoTranslateSmallTextBoost)
+    CheckboxItem(
+        label = "ALL-CAPS manga lettering$seriesSuffix",
+        checked = effectiveAllCaps,
+        onClick = {
+            val next = !effectiveAllCaps
+            if (perMangaMode && mangaId > 0L) {
+                val updated = ReaderMangaSettingsStore.write(mangaSettingsJson, mangaId) {
+                    it.copy(allCaps = next)
+                }
+                prefs.autoTranslateMangaSettings.set(updated)
+            } else {
+                prefs.autoTranslateAllCaps.set(next)
+            }
+        },
+    )
 
     SliderItem(
         value = fontScale,
@@ -496,9 +604,13 @@ internal fun ColumnScope.TranslateSettingsPage(
         pillColor = MaterialTheme.colorScheme.surfaceContainerHighest,
     )
 
-    ChipSectionHeader("Performance & storage")
+    ChipSectionHeader("Performance & automation")
     CheckboxItem(
-        label = "Wi-Fi only background pre-translation & Vision AI",
+        label = "Auto-translate newly downloaded chapters offline",
+        pref = prefs.autoTranslateOnDownload,
+    )
+    CheckboxItem(
+        label = "Wi-Fi only pre-translation, downloads & Vision AI",
         pref = prefs.autoTranslateWifiOnlyPreload,
     )
     SliderItem(
@@ -523,13 +635,24 @@ internal fun ColumnScope.TranslateSettingsPage(
     }
 
     if (effectiveEnabled) {
-        OutlinedButton(
-            onClick = onEditCurrentPageBubbles,
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = TabbedDialogPaddings.Horizontal, vertical = 4.dp),
         ) {
-            Text("Inspect / edit current page bubbles")
+            OutlinedButton(
+                onClick = onEditCurrentPageBubbles,
+                modifier = Modifier.weight(1f),
+            ) {
+                Text("Edit bubbles")
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            OutlinedButton(
+                onClick = onCompareCurrentPage,
+                modifier = Modifier.weight(1f),
+            ) {
+                Text("Compare split")
+            }
         }
     }
 

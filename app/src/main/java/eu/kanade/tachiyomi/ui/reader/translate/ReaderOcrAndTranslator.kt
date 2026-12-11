@@ -29,6 +29,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -36,6 +37,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.net.URLEncoder
 import java.util.ArrayDeque
 import java.util.concurrent.ConcurrentHashMap
@@ -62,6 +64,7 @@ data class TranslationBatchResult(
  */
 class ReaderOcrAndTranslator(
     baseHttpClient: OkHttpClient? = null,
+    private val diskTextCacheFile: File? = null,
 ) {
 
     private val httpClient: OkHttpClient = (baseHttpClient?.newBuilder() ?: OkHttpClient.Builder())
@@ -75,6 +78,8 @@ class ReaderOcrAndTranslator(
         .writeTimeout(16, TimeUnit.SECONDS)
         .build()
 
+    private val diskJson = Json { ignoreUnknownKeys = true }
+
     private var activeOcrLang: TranslateSourceLang? = null
     private var recognizer: TextRecognizer? = null
 
@@ -82,6 +87,7 @@ class ReaderOcrAndTranslator(
     private var offlineTranslator: Translator? = null
 
     private val ocrTileSemaphore = Semaphore(2)
+    private var dirtyCacheWrites = 0
 
     private val textCache = object : LinkedHashMap<String, String>(256, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean = size > 2500
@@ -92,7 +98,43 @@ class ReaderOcrAndTranslator(
             size > 16
     }
 
-    private val detectedMangaLangs = ConcurrentHashMap<Long, TranslateSourceLang>()
+    private val mangaLangVotes = ConcurrentHashMap<Long, ReaderTranslationPolisher.LanguageVoteTracker>()
+
+    init {
+        loadDiskTextCache()
+    }
+
+    private fun loadDiskTextCache() {
+        val file = diskTextCacheFile ?: return
+        if (!file.exists() || file.length() <= 2L) return
+        val loaded = runCatching {
+            diskJson.decodeFromString<Map<String, String>>(file.readText())
+        }.getOrNull() ?: return
+        synchronized(textCache) {
+            textCache.putAll(loaded)
+        }
+    }
+
+    private fun flushDiskTextCacheIfNeeded(force: Boolean = false) {
+        val file = diskTextCacheFile ?: return
+        val snapshot: Map<String, String> = synchronized(textCache) {
+            if (!force && dirtyCacheWrites < 6) return
+            dirtyCacheWrites = 0
+            LinkedHashMap(textCache)
+        }
+        val _ = runCatching {
+            file.parentFile?.let { val _ = it.mkdirs() }
+            val tmp = File(file.parentFile ?: file.absoluteFile.parentFile, "${file.name}.tmp")
+            tmp.writeText(diskJson.encodeToString(snapshot))
+            val _ = tmp.renameTo(file)
+        }
+    }
+
+    private fun resolvedAutoLang(mangaId: Long): TranslateSourceLang? {
+        if (mangaId <= 0L) return null
+        val tracker = mangaLangVotes[mangaId] ?: return null
+        return tracker.lockedLanguage() ?: tracker.bestSoFar()
+    }
 
     @Synchronized
     private fun getRecognizer(lang: TranslateSourceLang): TextRecognizer {
@@ -133,6 +175,7 @@ class ReaderOcrAndTranslator(
 
     @Synchronized
     fun releaseIdleResources() {
+        flushDiskTextCacheIfNeeded(force = true)
         val _ = runCatching { recognizer?.close() }
         recognizer = null
         activeOcrLang = null
@@ -152,29 +195,35 @@ class ReaderOcrAndTranslator(
         var raw: List<ReaderOcrElement>
 
         if (config.sourceLang == TranslateSourceLang.AUTO) {
-            val cached = if (config.mangaId > 0L) detectedMangaLangs[config.mangaId] else null
-            if (cached != null) {
-                effectiveLang = cached
+            val tracker = if (config.mangaId > 0L) {
+                mangaLangVotes.computeIfAbsent(config.mangaId) { ReaderTranslationPolisher.LanguageVoteTracker() }
+            } else {
+                null
+            }
+            val locked = tracker?.lockedLanguage()
+            if (locked != null) {
+                effectiveLang = locked
                 raw = recognizeTiled(getRecognizer(effectiveLang), bitmap)
             } else {
                 val jpProbe = recognizeTiled(getRecognizer(TranslateSourceLang.JAPANESE), bitmap)
-                val detected = ReaderTranslationPolisher.detectScriptLanguage(jpProbe.map { it.text })
+                val jpTexts = jpProbe.map { it.text }
+                val detected = ReaderTranslationPolisher.detectScriptLanguage(jpTexts)
                 if (detected == TranslateSourceLang.JAPANESE || detected == TranslateSourceLang.CHINESE) {
                     effectiveLang = detected
                     raw = jpProbe
+                    val _ = tracker?.recordPage(detected, ReaderTranslationPolisher.countScriptGlyphs(jpTexts))
                 } else {
                     val krProbe = recognizeTiled(getRecognizer(TranslateSourceLang.KOREAN), bitmap)
-                    val krDetected = ReaderTranslationPolisher.detectScriptLanguage(krProbe.map { it.text })
+                    val krTexts = krProbe.map { it.text }
+                    val krDetected = ReaderTranslationPolisher.detectScriptLanguage(krTexts)
                     if (krDetected == TranslateSourceLang.KOREAN) {
                         effectiveLang = TranslateSourceLang.KOREAN
                         raw = krProbe
+                        val _ = tracker?.recordPage(krDetected, ReaderTranslationPolisher.countScriptGlyphs(krTexts))
                     } else {
-                        effectiveLang = detected ?: TranslateSourceLang.AUTO
+                        effectiveLang = detected ?: tracker?.bestSoFar() ?: TranslateSourceLang.AUTO
                         raw = if (jpProbe.size >= krProbe.size) jpProbe else krProbe
                     }
-                }
-                if (config.mangaId > 0L && effectiveLang != TranslateSourceLang.AUTO) {
-                    detectedMangaLangs[config.mangaId] = effectiveLang
                 }
             }
         } else {
@@ -196,16 +245,34 @@ class ReaderOcrAndTranslator(
             filterSfx = effectiveConfig.filterSfx,
             sfxMode = effectiveConfig.sfxMode,
         )
-        if (effectiveConfig.smallTextBoost && merged.isNotEmpty() && maxSmallBoosts > 0) {
-            merged = refineSmallBubbles(
-                getRecognizer(effectiveConfig.sourceLang),
-                bitmap,
-                merged,
-                effectiveConfig,
-                maxSmallBoosts,
-            )
+        if (effectiveConfig.smallTextBoost && maxSmallBoosts > 0) {
+            val client = getRecognizer(effectiveConfig.sourceLang)
+            if (merged.isNotEmpty()) {
+                merged = refineSmallBubbles(
+                    client,
+                    bitmap,
+                    merged,
+                    effectiveConfig,
+                    maxSmallBoosts,
+                )
+            }
+            // Missed-bubble fallback scan: recover high-contrast enclosed bubbles ML Kit skipped on pass 1
+            if (maxSmallBoosts >= 6 && merged.size < 18) {
+                val recovered = recoverMissedBubbles(client, bitmap, merged, effectiveConfig)
+                if (recovered.isNotEmpty()) {
+                    merged = merged + recovered
+                }
+            }
         }
-        return merged
+
+        // True panel-gutter reading order (top-to-bottom, right-to-left for manga; LTR for webtoons)
+        return ReaderPanelOrderer.orderBubbles(
+            bubbles = merged,
+            imageWidth = bitmap.width,
+            imageHeight = bitmap.height,
+            rightToLeft = effectiveConfig.sourceLang.rightToLeft,
+            bitmap = bitmap,
+        )
     }
 
     /**
@@ -405,10 +472,23 @@ class ReaderOcrAndTranslator(
                 }
             }
 
-            if (bestEls.isEmpty()) {
+            var finalEls = bestEls
+            // Slanted / tilted shout recovery: if upright OCR produced weak/garbled text, probe +-22 deg rotations
+            val uprightScore = scriptCoherenceScore(finalEls)
+            if (uprightScore < 5 && max(dstW, dstH) <= 900) {
+                for (angle in floatArrayOf(-22f, 22f)) {
+                    val rotEls = runRotatedProbe(client, boosted, angle)
+                    val rotScore = scriptCoherenceScore(rotEls)
+                    if (rotScore > scriptCoherenceScore(finalEls) + 2) {
+                        finalEls = rotEls
+                    }
+                }
+            }
+
+            if (finalEls.isEmpty()) {
                 ""
             } else {
-                val scaledBack = bestEls.map { el ->
+                val scaledBack = finalEls.map { el ->
                     ReaderOcrElement(
                         text = el.text,
                         left = (el.left / scale).roundToInt(),
@@ -439,11 +519,172 @@ class ReaderOcrAndTranslator(
             boosted.recycle()
         }
 
-        return if (candidateText.length >= b.text.length && candidateText.isNotEmpty()) {
+        val origGarbled = ReaderTranslationPolisher.isLikelyGarbledOcr(b.text, config.sourceLang)
+        val candGarbled = ReaderTranslationPolisher.isLikelyGarbledOcr(candidateText, config.sourceLang)
+        return if (candidateText.isNotEmpty() &&
+            ((origGarbled && !candGarbled) || candidateText.length >= b.text.length)
+        ) {
             b.copy(text = candidateText)
         } else {
             b
         }
+    }
+
+    private suspend fun runRotatedProbe(
+        client: TextRecognizer,
+        cropBitmap: Bitmap,
+        degrees: Float,
+    ): List<ReaderOcrElement> {
+        val w = cropBitmap.width
+        val h = cropBitmap.height
+        val rotated = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        return try {
+            val canvas = Canvas(rotated)
+            canvas.drawColor(Color.WHITE)
+            canvas.rotate(degrees, w / 2f, h / 2f)
+            canvas.drawBitmap(cropBitmap, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
+            runTile(client, rotated, 0, 0)
+        } finally {
+            rotated.recycle()
+        }
+    }
+
+    /**
+     * Fast downscaled connected-component pre-scanner for enclosed bright/dark bubbles with interior ink
+     * that ML Kit missed completely on Pass 1 (e.g. dramatic white-on-black or cramped kanji bubbles).
+     */
+    private suspend fun recoverMissedBubbles(
+        client: TextRecognizer,
+        bitmap: Bitmap,
+        existing: List<ReaderMergedBubble>,
+        config: ReaderTranslateConfig,
+    ): List<ReaderMergedBubble> {
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w < 300 || h < 300 || h > w * 4) return emptyList()
+
+        val gw = 72
+        val gh = ((h.toFloat() / w) * gw).roundToInt().coerceIn(48, 130)
+        val lumaGrid = IntArray(gw * gh)
+        for (gy in 0 until gh) {
+            val py = ((gy + 0.5f) * h / gh).toInt().coerceIn(0, h - 1)
+            val row = gy * gw
+            for (gx in 0 until gw) {
+                val px = ((gx + 0.5f) * w / gw).toInt().coerceIn(0, w - 1)
+                val c = bitmap.getPixel(px, py)
+                lumaGrid[row + gx] = (77 * Color.red(c) + 150 * Color.green(c) + 29 * Color.blue(c)) shr 8
+            }
+        }
+
+        // Look for compact enclosed dark blobs (white-on-black bubbles are ML Kit's #1 missed class)
+        val visited = BooleanArray(gw * gh)
+        val queue = IntArray(gw * gh)
+        val candidates = ArrayList<Rect>(4)
+
+        for (sy in 2 until gh - 2) {
+            for (sx in 2 until gw - 2) {
+                val startIdx = sy * gw + sx
+                if (visited[startIdx] || lumaGrid[startIdx] > 42) continue
+                var head = 0
+                var tail = 0
+                visited[startIdx] = true
+                queue[tail++] = startIdx
+                var minX = sx
+                var maxX = sx
+                var minY = sy
+                var maxY = sy
+                var touchesEdge = false
+                while (head < tail) {
+                    val cur = queue[head++]
+                    val cx = cur % gw
+                    val cy = cur / gw
+                    if (cx < minX) minX = cx
+                    if (cx > maxX) maxX = cx
+                    if (cy < minY) minY = cy
+                    if (cy > maxY) maxY = cy
+                    if (cx == 0 || cx == gw - 1 || cy == 0 || cy == gh - 1) touchesEdge = true
+                    val neighbors = intArrayOf(cur - 1, cur + 1, cur - gw, cur + gw)
+                    for (nb in neighbors) {
+                        if (nb in lumaGrid.indices && !visited[nb] && lumaGrid[nb] <= 52) {
+                            val ncx = nb % gw
+                            if (abs(ncx - cx) <= 1) {
+                                visited[nb] = true
+                                queue[tail++] = nb
+                            }
+                        }
+                    }
+                }
+                val bwCells = maxX - minX + 1
+                val bhCells = maxY - minY + 1
+                if (touchesEdge || bwCells !in 5..(gw / 2) || bhCells !in 6..(gh / 2)) continue
+                val boxArea = bwCells * bhCells
+                val fillRatio = tail.toFloat() / boxArea
+                if (fillRatio !in 0.42f..0.92f) continue
+
+                // Must have bright white interior pixels (text ink inside dark bubble!)
+                var brightInterior = 0
+                for (gy in minY + 1 until maxY) {
+                    val rOff = gy * gw
+                    for (gx in minX + 1 until maxX) {
+                        if (lumaGrid[rOff + gx] >= 165) brightInterior++
+                    }
+                }
+                if (brightInterior < 2 || brightInterior > boxArea * 0.45f) continue
+
+                val imgRect = Rect(
+                    (minX * w / gw).coerceIn(0, w - 1),
+                    (minY * h / gh).coerceIn(0, h - 1),
+                    ((maxX + 1) * w / gw).coerceIn(1, w),
+                    ((maxY + 1) * h / gh).coerceIn(1, h),
+                )
+                val overlapsExisting = existing.any { b ->
+                    max(0, min(b.right, imgRect.right) - max(b.left, imgRect.left)) > 0 &&
+                        max(0, min(b.bottom, imgRect.bottom) - max(b.top, imgRect.top)) > 0
+                }
+                if (!overlapsExisting) {
+                    candidates.add(imgRect)
+                    if (candidates.size >= 3) break
+                }
+            }
+            if (candidates.size >= 3) break
+        }
+        if (candidates.isEmpty()) return emptyList()
+
+        val recovered = ArrayList<ReaderMergedBubble>(candidates.size)
+        for (rect in candidates) {
+            val scale = min(2.2f, 1100f / max(rect.width(), rect.height()).coerceAtLeast(1)).coerceAtLeast(1.25f)
+            val dstW = (rect.width() * scale).roundToInt().coerceAtLeast(32)
+            val dstH = (rect.height() * scale).roundToInt().coerceAtLeast(32)
+            val cropBmp = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.ARGB_8888)
+            val foundEls = try {
+                Canvas(cropBmp).drawBitmap(bitmap, rect, Rect(0, 0, dstW, dstH), Paint(Paint.FILTER_BITMAP_FLAG))
+                val _ = enhanceCropForOcr(cropBmp, forceInvert = true)
+                runTile(client, cropBmp, 0, 0)
+            } finally {
+                cropBmp.recycle()
+            }
+            if (foundEls.isEmpty() || scriptCoherenceScore(foundEls) < 4) continue
+            val scaledBack = foundEls.map { el ->
+                ReaderOcrElement(
+                    text = el.text,
+                    left = rect.left + (el.left / scale).roundToInt(),
+                    top = rect.top + (el.top / scale).roundToInt(),
+                    right = rect.left + (el.right / scale).roundToInt(),
+                    bottom = rect.top + (el.bottom / scale).roundToInt(),
+                )
+            }
+            val mergedCand = ReaderBubbleMerger.merge(
+                rawElements = scaledBack,
+                sourceLang = config.sourceLang,
+                imageWidth = w,
+                imageHeight = h,
+                filterFurigana = config.filterFurigana,
+                filterSfx = config.filterSfx,
+                sfxMode = config.sfxMode,
+            ).filter { !ReaderTranslationPolisher.isLikelyGarbledOcr(it.text, config.sourceLang) }
+            recovered.addAll(mergedCand)
+        }
+        return recovered
     }
 
     /**
@@ -714,7 +955,7 @@ class ReaderOcrAndTranslator(
         if (bubbles.isEmpty()) return@withContext TranslationBatchResult(emptyList(), config.engine.label)
 
         val effectiveSource = if (config.sourceLang == TranslateSourceLang.AUTO && config.mangaId > 0L) {
-            detectedMangaLangs[config.mangaId] ?: config.sourceLang
+            resolvedAutoLang(config.mangaId) ?: config.sourceLang
         } else {
             config.sourceLang
         }
@@ -768,10 +1009,11 @@ class ReaderOcrAndTranslator(
             includeHonorificDefaults = useHonorificDefaults,
         )
 
-        // Selective Hybrid Vision AI: save user API quota on simple 1-2 bubble clean pages
+        // Selective Hybrid Vision AI: save user API quota on simple 1-2 bubble clean pages;
+        // escalate dense, tiny, or OCR-garbled pages to Vision AI.
         val shouldUseVision = allowVisionUpload &&
             resolvedConfig.effectiveVisionMode &&
-            (!resolvedConfig.hybridVision || shouldTriggerHybridVision(remBubbles))
+            (!resolvedConfig.hybridVision || shouldTriggerHybridVision(remBubbles, resolvedConfig.sourceLang))
 
         if (shouldUseVision) {
             val recent = getRecentContext(resolvedConfig.mangaId)
@@ -809,9 +1051,172 @@ class ReaderOcrAndTranslator(
         )
     }
 
-    private fun shouldTriggerHybridVision(bubbles: List<ReaderMergedBubble>): Boolean {
+    /**
+     * Multi-page batched LLM translation for chapter batch mode:
+     * Packs 2-3 consecutive pages (up to 36 bubbles) into a single prompt for cross-page
+     * dialogue continuity and ~50% fewer API round-trips.
+     */
+    suspend fun translateMultiPageBatch(
+        pagesBubbles: List<List<ReaderMergedBubble>>,
+        config: ReaderTranslateConfig,
+    ): Pair<List<List<String>>, String> = withContext(Dispatchers.IO) {
+        if (pagesBubbles.isEmpty()) return@withContext emptyList<List<String>>() to config.engine.label
+        val allFlatTexts = ArrayList<String>()
+        val pageCounts = IntArray(pagesBubbles.size)
+        val sfxOverrides = HashMap<Int, String>()
+        val resolvedLang = if (config.sourceLang == TranslateSourceLang.AUTO && config.mangaId > 0L) {
+            resolvedAutoLang(config.mangaId) ?: config.sourceLang
+        } else {
+            config.sourceLang
+        }
+        val resolvedConfig = if (resolvedLang != config.sourceLang) config.copy(sourceLang = resolvedLang) else config
+
+        var flatIdx = 0
+        for (p in pagesBubbles.indices) {
+            val bubbles = pagesBubbles[p]
+            pageCounts[p] = bubbles.size
+            for (b in bubbles) {
+                val dictHit = if (
+                    resolvedConfig.targetLang == TranslateTargetLang.ENGLISH &&
+                    resolvedConfig.sfxMode != TranslateSfxMode.SKIP &&
+                    b.isSfx
+                ) {
+                    ReaderSfxDictionary.lookup(b.text, resolvedConfig.sourceLang)
+                } else {
+                    null
+                }
+                if (dictHit != null) sfxOverrides[flatIdx] = dictHit
+                allFlatTexts.add(b.text)
+                flatIdx++
+            }
+        }
+
+        val nonSfxIndices = allFlatTexts.indices.filter { !sfxOverrides.containsKey(it) }
+        val nonSfxTexts = nonSfxIndices.map { allFlatTexts[it] }
+        val batchRes = if (nonSfxTexts.isNotEmpty()) {
+            translateBatch(nonSfxTexts, resolvedConfig)
+        } else {
+            TranslationBatchResult(emptyList(), "SFX Dict")
+        }
+
+        val mergedFlat = Array(allFlatTexts.size) { idx -> sfxOverrides[idx] ?: allFlatTexts[idx] }
+        for (k in nonSfxIndices.indices) {
+            mergedFlat[nonSfxIndices[k]] = batchRes.translations.getOrElse(k) { nonSfxTexts[k] }
+        }
+
+        val perPage = ArrayList<List<String>>(pagesBubbles.size)
+        var cursor = 0
+        for (cnt in pageCounts) {
+            perPage.add(List(cnt) { offset -> mergedFlat[cursor + offset] })
+            cursor += cnt
+        }
+        perPage to batchRes.engineLabel
+    }
+
+    /**
+     * Auto-Glossary Name & Term Extractor (uses user's configured LLM or Local Ollama LAN).
+     * Scans raw dialogue lines from the current chapter and proposes clean `Original=English` pairs.
+     */
+    suspend fun extractGlossarySuggestions(
+        rawTexts: List<String>,
+        config: ReaderTranslateConfig,
+    ): List<Pair<String, String>> = withContext(Dispatchers.IO) {
+        val uniqueLines = rawTexts.map { it.trim() }.filter { it.length >= 2 }.distinct().take(60)
+        if (uniqueLines.isEmpty()) return@withContext emptyList()
+        val isLlm = config.engine == TranslateEngine.GEMINI ||
+            config.engine == TranslateEngine.OPENAI ||
+            config.engine == TranslateEngine.LOCAL_OLLAMA
+        if (!isLlm) return@withContext emptyList()
+        if (config.engine.requiresUserApiKey && config.apiKey.isBlank()) return@withContext emptyList()
+
+        val prompt = buildString {
+            append(
+                "Extract recurring character names, titles, locations, or special move names from these manga lines.\n",
+            )
+            append("Return ONLY a JSON array of [original, english] string pairs (max 15 entries), e.g. ")
+            append("[[\"五条悟\",\"Gojo Satoru\"],[\"領域展開\",\"Domain Expansion\"]].\n")
+            append("Lines: ").append(JSONArray(uniqueLines).toString())
+        }
+
+        val rawResponse = runCatching {
+            when (config.engine) {
+                TranslateEngine.GEMINI -> {
+                    val key = config.apiKey.trim()
+                    val model = config.apiModel.trim().ifEmpty { "gemini-2.0-flash" }
+                    val endpoint =
+                        "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$key"
+                    val payload = JSONObject().apply {
+                        put(
+                            "contents",
+                            JSONArray().put(
+                                JSONObject().put("parts", JSONArray().put(JSONObject().put("text", prompt))),
+                            ),
+                        )
+                        put(
+                            "generationConfig",
+                            JSONObject().put("temperature", 0.1).put("responseMimeType", "application/json"),
+                        )
+                    }
+                    val body = postJson(endpoint, payload.toString(), emptyMap(), useVisionClient = true)
+                    JSONObject(body)
+                        .getJSONArray("candidates").getJSONObject(0)
+                        .getJSONObject("content").getJSONArray("parts").getJSONObject(0)
+                        .getString("text")
+                }
+                TranslateEngine.OPENAI, TranslateEngine.LOCAL_OLLAMA -> {
+                    val isLocal = config.engine == TranslateEngine.LOCAL_OLLAMA
+                    val key = config.apiKey.trim()
+                    val defaultBase = if (isLocal) "http://192.168.1.100:11434/v1" else "https://api.openai.com/v1"
+                    val defaultModel = if (isLocal) "qwen2.5:7b" else "gpt-4o-mini"
+                    val base = config.apiBaseUrl.trim().ifEmpty { defaultBase }.trimEnd('/')
+                    val model = config.apiModel.trim().ifEmpty { defaultModel }
+                    val payload = JSONObject().apply {
+                        put("model", model)
+                        put("temperature", 0.1)
+                        put(
+                            "messages",
+                            JSONArray().put(JSONObject().put("role", "user").put("content", prompt)),
+                        )
+                    }
+                    val headers = if (key.isNotEmpty()) mapOf("Authorization" to "Bearer $key") else emptyMap()
+                    val body = postJson("$base/chat/completions", payload.toString(), headers, useVisionClient = true)
+                    JSONObject(body)
+                        .getJSONArray("choices").getJSONObject(0)
+                        .getJSONObject("message").getString("content")
+                }
+            }
+        }.getOrDefault("")
+
+        parseGlossaryPairs(rawResponse)
+    }
+
+    private fun parseGlossaryPairs(raw: String): List<Pair<String, String>> {
+        val s = raw.indexOf('[')
+        val e = raw.lastIndexOf(']')
+        if (s == -1 || e <= s) return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw.substring(s, e + 1))
+            val out = ArrayList<Pair<String, String>>()
+            for (i in 0 until arr.length()) {
+                val pair = arr.optJSONArray(i) ?: continue
+                if (pair.length() < 2) continue
+                val src = pair.optString(0, "").trim()
+                val dst = pair.optString(1, "").trim()
+                if (src.isNotEmpty() && dst.isNotEmpty() && src != dst) {
+                    out.add(src to dst)
+                }
+            }
+            out.distinctBy { it.first }.take(15)
+        }.getOrDefault(emptyList())
+    }
+
+    private fun shouldTriggerHybridVision(
+        bubbles: List<ReaderMergedBubble>,
+        sourceLang: TranslateSourceLang,
+    ): Boolean {
         if (bubbles.size >= 3) return true
         if (bubbles.any { it.text.length <= 3 || it.width < 60 || it.height < 60 }) return true
+        if (bubbles.any { ReaderTranslationPolisher.isLikelyGarbledOcr(it.text, sourceLang) }) return true
         return false
     }
 
@@ -821,7 +1226,7 @@ class ReaderOcrAndTranslator(
     ): TranslationBatchResult = withContext(Dispatchers.IO) {
         if (texts.isEmpty()) return@withContext TranslationBatchResult(emptyList(), config.engine.label)
         val effectiveSource = if (config.sourceLang == TranslateSourceLang.AUTO && config.mangaId > 0L) {
-            detectedMangaLangs[config.mangaId] ?: config.sourceLang
+            resolvedAutoLang(config.mangaId) ?: config.sourceLang
         } else {
             config.sourceLang
         }
@@ -876,9 +1281,11 @@ class ReaderOcrAndTranslator(
                     val tx = translated.getOrElse(k) { orig }
                     for (idx in indices) results[idx] = tx
                     textCache[cacheKey(resolvedConfig, glossarySig, orig)] = tx
+                    dirtyCacheWrites++
                     k++
                 }
             }
+            flushDiskTextCacheIfNeeded(force = false)
         }
 
         val finalList = results.mapIndexed { idx, v -> v ?: texts[idx] }
@@ -896,7 +1303,8 @@ class ReaderOcrAndTranslator(
         if (config.engine == TranslateEngine.FREE_ONLINE || config.engine == TranslateEngine.OFFLINE_MLKIT) {
             return@withContext ApiKeyTestResult(true, "${config.engine.label} needs no API key", 0L)
         }
-        if (config.engine.requiresUserApiKey && config.apiKey.isBlank()) {
+        val isCustomDeepLx = config.engine == TranslateEngine.DEEPL && config.apiBaseUrl.isNotBlank()
+        if (config.engine.requiresUserApiKey && !isCustomDeepLx && config.apiKey.isBlank()) {
             return@withContext ApiKeyTestResult(false, "Enter your ${config.engine.label} API key first", 0L)
         }
         val started = System.currentTimeMillis()
@@ -995,9 +1403,13 @@ class ReaderOcrAndTranslator(
     }
 
     fun clearContextAndCache() {
-        synchronized(textCache) { textCache.clear() }
+        synchronized(textCache) {
+            textCache.clear()
+            dirtyCacheWrites = 0
+        }
         synchronized(mangaContexts) { mangaContexts.clear() }
-        detectedMangaLangs.clear()
+        mangaLangVotes.clear()
+        val _ = runCatching { diskTextCacheFile?.delete() }
     }
 
     private fun getRecentContext(mangaId: Long): List<String> = synchronized(mangaContexts) {
@@ -1347,8 +1759,40 @@ class ReaderOcrAndTranslator(
 
     private fun translateDeepL(texts: List<String>, config: ReaderTranslateConfig): List<String> {
         val key = config.apiKey.trim()
-        require(key.isNotEmpty())
-        val endpoint = config.apiBaseUrl.trim().ifEmpty {
+        val customUrl = config.apiBaseUrl.trim()
+        val isDeepLx = customUrl.isNotEmpty() && key.isEmpty()
+        if (!isDeepLx) require(key.isNotEmpty())
+
+        if (isDeepLx) {
+            // Self-hosted DeepLX protocol: POST {"text": "...", "source_lang": "JA", "target_lang": "EN"}
+            val joined = texts.joinToString(BATCH_DELIM)
+            val payload = JSONObject().apply {
+                put("text", joined)
+                put("target_lang", config.targetLang.code.uppercase())
+                if (config.sourceLang != TranslateSourceLang.AUTO) {
+                    put("source_lang", config.sourceLang.code.uppercase())
+                }
+            }
+            val body = postJson(customUrl, payload.toString(), emptyMap())
+            val translated = JSONObject(body).optString("data", "").trim()
+            if (translated.isNotEmpty()) {
+                val parts = translated.split(SPLIT_REGEX).map { it.trim() }
+                if (parts.size == texts.size) return parts
+            }
+            return texts.map { item ->
+                val p = JSONObject().apply {
+                    put("text", item)
+                    put("target_lang", config.targetLang.code.uppercase())
+                    if (config.sourceLang != TranslateSourceLang.AUTO) {
+                        put("source_lang", config.sourceLang.code.uppercase())
+                    }
+                }
+                val b = postJson(customUrl, p.toString(), emptyMap())
+                JSONObject(b).optString("data", item).trim().ifEmpty { item }
+            }
+        }
+
+        val endpoint = customUrl.ifEmpty {
             if (key.endsWith(":fx")) "https://api-free.deepl.com/v2/translate" else "https://api.deepl.com/v2/translate"
         }
         val payload = JSONObject().apply {
@@ -1374,7 +1818,8 @@ class ReaderOcrAndTranslator(
         append("Translate these manga bubbles (in reading order) from ").append(config.sourceLang.label)
             .append(" to concise, natural ").append(config.targetLang.label)
             .append(
-                " comic dialogue. If adjacent bubbles split one sentence, keep the phrasing flowing naturally across them. ",
+                " comic dialogue. If adjacent bubbles split one sentence, keep the phrasing flowing naturally " +
+                    "across them. ",
             )
             .append("Return ONLY a JSON array of ").append(texts.size).append(" strings.\n")
         append("Honorifics: ").append(config.honorificMode.promptRule).append('\n')

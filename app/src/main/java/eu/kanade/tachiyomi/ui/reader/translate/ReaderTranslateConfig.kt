@@ -169,7 +169,7 @@ data class ReaderTranslateConfig(
             (!engine.requiresUserApiKey || apiKey.isNotBlank())
 
     fun cacheFingerprint(): String = buildString {
-        append("v5_")
+        append("v6_")
         append(sourceLang.code).append('_')
         append(targetLang.code).append('_')
         append(engine.id).append('_')
@@ -212,6 +212,8 @@ data class ReaderMergedBubble(
     val bottom: Int,
     val isVerticalOrigin: Boolean,
     val isSfx: Boolean = false,
+    val fontScalePercent: Int = 100,
+    val styleOverride: String = "auto",
 ) {
     val width: Int get() = (right - left).coerceAtLeast(1)
     val height: Int get() = (bottom - top).coerceAtLeast(1)

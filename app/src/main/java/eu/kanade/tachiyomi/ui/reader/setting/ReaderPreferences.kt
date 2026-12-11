@@ -171,6 +171,9 @@ class ReaderPreferences(
     val autoTranslateWifiOnlyPreload: Preference<Boolean> =
         preferenceStore.getBoolean("mangalens_wifi_only_preload", false)
 
+    val autoTranslateOnDownload: Preference<Boolean> =
+        preferenceStore.getBoolean("mangalens_auto_translate_on_download", false)
+
     // endregion
 
     // region Split two-page spread

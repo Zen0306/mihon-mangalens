@@ -41,6 +41,7 @@ import mihon.icons.materialsymbols.rounded.Download
 import mihon.icons.materialsymbols.rounded.Explore
 import mihon.icons.materialsymbols.rounded.Info
 import mihon.icons.materialsymbols.rounded.Palette
+import mihon.icons.materialsymbols.rounded.Public
 import mihon.icons.materialsymbols.rounded.Search
 import mihon.icons.materialsymbols.rounded.Security
 import mihon.icons.materialsymbols.rounded.Storage
@@ -148,7 +149,7 @@ data object SettingsMainScreen : NavKey {
                         CompositionLocalProvider(LocalContentColor provides contentColor) {
                             TextPreferenceWidget(
                                 modifier = modifier,
-                                title = stringResource(item.titleRes),
+                                title = item.titleText ?: stringResource(item.titleRes!!),
                                 subtitle = item.formatSubtitle(),
                                 icon = item.icon,
                                 onPreferenceClick = { navigator.navigate(item.screen, twoPane) },
@@ -166,7 +167,8 @@ data object SettingsMainScreen : NavKey {
     }
 
     private data class Item(
-        val titleRes: StringResource,
+        val titleRes: StringResource? = null,
+        val titleText: String? = null,
         val subtitleRes: StringResource? = null,
         val formatSubtitle: @Composable () -> String? = { subtitleRes?.let { stringResource(it) } },
         val icon: ImageVector,
@@ -191,6 +193,12 @@ data object SettingsMainScreen : NavKey {
             subtitleRes = MR.strings.pref_reader_summary,
             icon = MaterialSymbols.AutoMirroredRounded.ChromeReaderMode,
             screen = SettingsReaderScreen,
+        ),
+        Item(
+            titleText = "Auto-Translate (MangaLens)",
+            formatSubtitle = { "Engines, API keys, Local LLM, glossaries, fonts & cache" },
+            icon = MaterialSymbols.Rounded.Public,
+            screen = SettingsTranslateScreen,
         ),
         Item(
             titleRes = MR.strings.pref_category_downloads,

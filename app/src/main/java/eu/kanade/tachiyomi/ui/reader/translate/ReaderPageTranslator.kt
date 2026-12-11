@@ -17,6 +17,7 @@ import dev.zacsweers.metro.SingleIn
 import eu.kanade.domain.chapter.model.toSChapter
 import eu.kanade.tachiyomi.data.download.DownloadManager
 import eu.kanade.tachiyomi.data.download.DownloadProvider
+import eu.kanade.tachiyomi.data.notification.NotificationReceiver
 import eu.kanade.tachiyomi.data.notification.Notifications
 import eu.kanade.tachiyomi.network.NetworkHelper
 import eu.kanade.tachiyomi.source.Source
@@ -29,6 +30,7 @@ import eu.kanade.tachiyomi.ui.reader.loader.PageLoader
 import eu.kanade.tachiyomi.ui.reader.model.ReaderChapter
 import eu.kanade.tachiyomi.ui.reader.model.ReaderPage
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderPreferences
+import eu.kanade.tachiyomi.util.system.cancelNotification
 import eu.kanade.tachiyomi.util.system.notify
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -36,13 +38,17 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -84,6 +90,14 @@ data class CacheStorageStats(
     val savedCount: Int,
 )
 
+data class ComparePageData(
+    val page: ReaderPage,
+    val rawBitmap: Bitmap,
+    val translatedBitmap: Bitmap,
+    val metadata: PageTranslationMetadata?,
+    val sourceLang: TranslateSourceLang,
+)
+
 @Serializable
 data class SavedBubbleRecord(
     val left: Int,
@@ -94,6 +108,9 @@ data class SavedBubbleRecord(
     val originalText: String,
     val translatedText: String,
     val isSfx: Boolean = false,
+    val deleted: Boolean = false,
+    val fontScalePercent: Int = 100,
+    val styleOverride: String = "auto",
 )
 
 @Serializable
@@ -104,12 +121,13 @@ data class PageTranslationMetadata(
 )
 
 /**
- * Native Mihon Reader page translator & redrawer injected into ReaderActivity, ReaderViewModel, and MangaViewModel.
- * - Persistent OkHttp HTTP/2 connection pool + WebP Lossy (Q88) cache on API 30+ (fallback JPEG Q92)
- * - Content-hash deduplication across mirrors + directional lookahead + thermal/battery & Wi-Fi throttling
- * - Per-manga auto-translate & source language overrides, SFX dictionary, tone presets, and Local Ollama LAN
- * - Multi-chapter background translation from Manga Details with Android progress notification
- * - Custom .ttf/.otf font import, glossary JSON backup/restore, and Translated Save/Share/Copy
+ * Native Mihon Reader page translator & redrawer injected across ReaderActivity, ReaderViewModel,
+ * MangaViewModel, Downloader, NotificationReceiver, and SettingsTranslateScreen.
+ * - In-place mutable bitmap redraw (halves peak RAM on giant webtoons) + dirty-rect ROI pixel ops
+ * - Persistent disk translation memory + negative `.empty` cache markers for 0 ms splash/cover skips
+ * - 2-stage pipelined batch translation (OCR N+1 while translating N) + multi-page LLM batching
+ * - Auto-translate newly downloaded chapters hook + notification Cancel action button
+ * - Auto-glossary name extractor + per-manga full style profiles + raw/translated split-curtain compare
  */
 @Inject
 @SingleIn(AppScope::class)
@@ -119,9 +137,13 @@ class ReaderPageTranslator(
     networkHelper: NetworkHelper,
 ) {
 
-    private val engine = ReaderOcrAndTranslator(networkHelper.client)
+    private val engine = ReaderOcrAndTranslator(
+        baseHttpClient = networkHelper.client,
+        diskTextCacheFile = File(context.cacheDir, "mangalens_text_memory.json"),
+    )
     private val preloadScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val preloadSemaphore = Semaphore(2)
+    private val autoDownloadMutex = Mutex()
     private val inFlight = ConcurrentHashMap<String, Deferred<File?>>()
     private val activeForegroundCount = AtomicInteger(0)
 
@@ -202,16 +224,40 @@ class ReaderPageTranslator(
             rawJson = mangaSettingsJson,
             mangaId = mangaId,
         )
+        val tonePreset = ReaderMangaSettingsStore.resolveTonePreset(
+            perMangaMode = perMangaMode,
+            globalToneId = readerPreferences.autoTranslateTonePreset.get(),
+            rawJson = mangaSettingsJson,
+            mangaId = mangaId,
+        )
+        val sfxMode = ReaderMangaSettingsStore.resolveSfxMode(
+            perMangaMode = perMangaMode,
+            globalSfxModeId = readerPreferences.autoTranslateSfxMode.get(),
+            rawJson = mangaSettingsJson,
+            mangaId = mangaId,
+        )
+        val fontStyle = ReaderMangaSettingsStore.resolveFontStyle(
+            perMangaMode = perMangaMode,
+            globalFontId = readerPreferences.autoTranslateFontStyle.get(),
+            rawJson = mangaSettingsJson,
+            mangaId = mangaId,
+        )
+        val allCaps = ReaderMangaSettingsStore.resolveAllCaps(
+            perMangaMode = perMangaMode,
+            globalAllCaps = readerPreferences.autoTranslateAllCaps.get(),
+            rawJson = mangaSettingsJson,
+            mangaId = mangaId,
+        )
         return ReaderTranslateConfig(
             enabled = enabled,
             sourceLang = sourceLang,
             targetLang = TranslateTargetLang.fromCode(readerPreferences.autoTranslateTargetLang.get()),
             engine = TranslateEngine.fromId(readerPreferences.autoTranslateEngine.get()),
-            fontStyle = TranslateFontStyle.fromId(readerPreferences.autoTranslateFontStyle.get()),
+            fontStyle = fontStyle,
             filterFurigana = readerPreferences.autoTranslateFilterFurigana.get(),
-            filterSfx = readerPreferences.autoTranslateFilterSfx.get(),
+            filterSfx = sfxMode == TranslateSfxMode.SKIP,
             smallTextBoost = readerPreferences.autoTranslateSmallTextBoost.get(),
-            allCaps = readerPreferences.autoTranslateAllCaps.get(),
+            allCaps = allCaps,
             fontScalePercent = readerPreferences.autoTranslateFontScale.get(),
             apiKey = readerPreferences.autoTranslateApiKey.get(),
             apiModel = readerPreferences.autoTranslateApiModel.get(),
@@ -222,8 +268,8 @@ class ReaderPageTranslator(
                 mangaId,
             ),
             honorificMode = TranslateHonorificMode.fromId(readerPreferences.autoTranslateHonorifics.get()),
-            tonePreset = TranslateTonePreset.fromId(readerPreferences.autoTranslateTonePreset.get()),
-            sfxMode = TranslateSfxMode.fromId(readerPreferences.autoTranslateSfxMode.get()),
+            tonePreset = tonePreset,
+            sfxMode = sfxMode,
             visionMode = readerPreferences.autoTranslateVisionMode.get(),
             hybridVision = readerPreferences.autoTranslateHybridVision.get(),
             wifiOnlyPreload = readerPreferences.autoTranslateWifiOnlyPreload.get(),
@@ -235,10 +281,6 @@ class ReaderPageTranslator(
     suspend fun testCurrentApiKey(mangaId: Long): ReaderOcrAndTranslator.ApiKeyTestResult =
         engine.testApiKey(currentConfig(mangaId))
 
-    /**
-     * Returns the translated cached image for [page] when Auto-Translate is active and not peeking raw,
-     * allowing ReaderViewModel's Save / Share / Copy actions to export the redrawn page directly.
-     */
     fun findTranslatedImageFile(page: ReaderPage): File? {
         if (_peekRaw.value) return null
         val mangaId = runCatching { page.chapter.chapter.mangaId }.getOrDefault(0L)
@@ -246,6 +288,35 @@ class ReaderPageTranslator(
         if (!config.enabled) return null
         val key = pageCacheKey(page, config)
         return findCachedFile(key)
+    }
+
+    /**
+     * Loads display-sized raw + translated bitmaps and saved bubble metadata for the interactive
+     * draggable split-curtain compare & tap-to-inspect overlay.
+     */
+    suspend fun loadComparePageData(page: ReaderPage): ComparePageData? = withContext(Dispatchers.IO) {
+        val mangaId = runCatching { page.chapter.chapter.mangaId }.getOrDefault(0L)
+        val config = currentConfig(mangaId)
+        val key = pageCacheKey(page, config)
+        val translatedFile = findCachedFile(key) ?: return@withContext null
+        val streamFn = page.stream ?: return@withContext null
+        val rawBytes = runCatching { streamFn().use { it.readBytes() } }.getOrNull() ?: return@withContext null
+        val translatedBytes = runCatching { translatedFile.readBytes() }.getOrNull() ?: return@withContext null
+
+        val rawBmp = decodePreviewBitmap(rawBytes) ?: return@withContext null
+        val txBmp = decodePreviewBitmap(translatedBytes)
+        if (txBmp == null) {
+            rawBmp.recycle()
+            return@withContext null
+        }
+        val meta = loadPageMetadata(page)
+        ComparePageData(
+            page = page,
+            rawBitmap = rawBmp,
+            translatedBitmap = txBmp,
+            metadata = meta,
+            sourceLang = config.sourceLang,
+        )
     }
 
     /**
@@ -260,6 +331,7 @@ class ReaderPageTranslator(
         if (ImageUtil.isAnimatedAndSupported(rawBuffer)) return rawBuffer
 
         val key = pageCacheKey(page, config)
+        if (hasEmptyMarker(key)) return rawBuffer
         val existing = findCachedFile(key)
         if (existing != null) {
             return withContext(Dispatchers.IO) {
@@ -286,6 +358,7 @@ class ReaderPageTranslator(
         if (!config.enabled) return rawStream
 
         val key = pageCacheKey(page, config)
+        if (hasEmptyMarker(key)) return rawStream
         val existing = findCachedFile(key)
         if (existing != null) {
             rawStream.close()
@@ -309,9 +382,7 @@ class ReaderPageTranslator(
     }
 
     /**
-     * Directional adaptive lookahead pre-translation:
-     * - Detects forward vs backward page turns so re-reading earlier pages preloads backward
-     * - Respects Wi-Fi only guard and automatically scales depth from 3 -> 1 under battery saver or thermal throttling
+     * Directional adaptive lookahead pre-translation.
      */
     fun preloadAhead(pages: List<ReaderPage>?, currentIndex: Int) {
         if (_peekRaw.value || pages.isNullOrEmpty()) return
@@ -341,7 +412,7 @@ class ReaderPageTranslator(
                 if (next.status != Page.State.Ready) continue
                 val streamFn = next.stream ?: continue
                 val key = pageCacheKey(next, config)
-                if (findCachedFile(key) != null || inFlight.containsKey(key)) continue
+                if (hasEmptyMarker(key) || findCachedFile(key) != null || inFlight.containsKey(key)) continue
 
                 launch {
                     preloadSemaphore.withPermit {
@@ -359,20 +430,12 @@ class ReaderPageTranslator(
         }
     }
 
-    /**
-     * Releases ML Kit native recognizers & translators when the reader goes idle in the background,
-     * freeing 40-70 MB of RAM without affecting any ongoing batch chapter job.
-     */
     fun releaseIdleResources() {
         if (activeForegroundCount.get() == 0 && batchJob?.isActive != true) {
             engine.releaseIdleResources()
         }
     }
 
-    /**
-     * Loads the saved bubble OCR + translation metadata for [page] so the user can inspect
-     * or edit individual speech bubbles right inside the reader.
-     */
     suspend fun loadPageMetadata(page: ReaderPage): PageTranslationMetadata? = withContext(Dispatchers.IO) {
         val mangaId = runCatching { page.chapter.chapter.mangaId }.getOrDefault(0L)
         val config = currentConfig(mangaId)
@@ -384,8 +447,8 @@ class ReaderPageTranslator(
     }
 
     /**
-     * Re-renders [page] instantly (~20ms with dirty-rect ROI, zero OCR or API calls) using the user's edited bubble
-     * texts, storing the result permanently so edits persist offline.
+     * Re-renders [page] in-place (~20ms, zero OCR/API calls) applying edited text, deleted/hidden bubbles,
+     * per-bubble font scale, and per-bubble style overrides.
      */
     fun applyBubbleEdits(
         page: ReaderPage,
@@ -401,7 +464,8 @@ class ReaderPageTranslator(
                 val rawBytes = withContext(Dispatchers.IO) { streamFn().use { it.readBytes() } }
                 val bitmap = decodeSafeBitmap(rawBytes) ?: return@runCatching false
                 try {
-                    val bubbles = editedRecords.map {
+                    val activeRecords = editedRecords.filter { !it.deleted && it.translatedText.isNotBlank() }
+                    val bubbles = activeRecords.map {
                         ReaderMergedBubble(
                             text = it.originalText,
                             left = it.left,
@@ -410,16 +474,23 @@ class ReaderPageTranslator(
                             bottom = it.bottom,
                             isVerticalOrigin = it.isVerticalOrigin,
                             isSfx = it.isSfx,
+                            fontScalePercent = it.fontScalePercent,
+                            styleOverride = it.styleOverride,
                         )
                     }
-                    val translations = editedRecords.map { it.translatedText }
-                    val redrawn = ReaderBubbleRedrawer.redrawPage(
-                        context = context,
-                        rawBitmap = bitmap,
-                        bubbles = bubbles,
-                        translations = translations,
-                        config = config,
-                    )
+                    val translations = activeRecords.map { it.translatedText }
+                    val redrawn = if (bubbles.isNotEmpty()) {
+                        ReaderBubbleRedrawer.redrawPage(
+                            context = context,
+                            rawBitmap = bitmap,
+                            bubbles = bubbles,
+                            translations = translations,
+                            config = config,
+                            inPlace = true,
+                        ) ?: bitmap
+                    } else {
+                        bitmap
+                    }
                     try {
                         withContext(Dispatchers.IO) {
                             val destFile = savedFile(key)
@@ -433,13 +504,14 @@ class ReaderPageTranslator(
                                 savedMetaFile(key),
                             )
                             deleteAllVariants(cacheDir, key)
+                            val _ = savedEmptyFile(key).delete()
                             if (imageExt == "webp") {
                                 val _ = File(savedDir, "$key.jpg").delete()
                             }
                         }
                         true
                     } finally {
-                        if (!redrawn.isRecycled) redrawn.recycle()
+                        if (redrawn !== bitmap && !redrawn.isRecycled) redrawn.recycle()
                     }
                 } finally {
                     if (!bitmap.isRecycled) bitmap.recycle()
@@ -450,10 +522,6 @@ class ReaderPageTranslator(
         }
     }
 
-    /**
-     * Invalidates only [page]'s cached files & text entries so the reader performs a fresh
-     * OCR + translation pass for that single page.
-     */
     fun retranslateSinglePage(page: ReaderPage, onReadyToReload: () -> Unit) {
         preloadScope.launch {
             val mangaId = runCatching { page.chapter.chapter.mangaId }.getOrDefault(0L)
@@ -474,8 +542,58 @@ class ReaderPageTranslator(
     }
 
     /**
-     * Batch-translates every page in the current chapter (and optionally the next chapter too)
-     * and stores the redrawn pages in permanent offline storage.
+     * Auto-detects recurring character names & terms from the current chapter using the user's LLM/Ollama
+     * and appends any new terms straight into the per-manga glossary. Returns count of added terms.
+     */
+    suspend fun autoExtractChapterGlossary(pages: List<ReaderPage>?, mangaId: Long): Int {
+        if (pages.isNullOrEmpty() || mangaId <= 0L) return 0
+        val config = currentConfig(mangaId)
+        val rawTexts = ArrayList<String>()
+
+        for (page in pages.take(12)) {
+            val meta = loadPageMetadata(page)
+            if (meta != null && meta.bubbles.isNotEmpty()) {
+                rawTexts.addAll(meta.bubbles.map { it.originalText })
+            }
+        }
+        // If no pages translated yet, quickly OCR up to first 4 ready pages
+        if (rawTexts.size < 6) {
+            for (page in pages.take(4)) {
+                val streamFn = page.stream ?: continue
+                if (page.status != Page.State.Ready) continue
+                val bytes = withContext(Dispatchers.IO) {
+                    runCatching { streamFn().use { it.readBytes() } }.getOrNull()
+                } ?: continue
+                val bmp = decodeSafeBitmap(bytes) ?: continue
+                try {
+                    val found = engine.recognizeBubbles(bmp, config, maxSmallBoosts = 4)
+                    rawTexts.addAll(found.map { it.text })
+                } finally {
+                    if (!bmp.isRecycled) bmp.recycle()
+                }
+            }
+        }
+        if (rawTexts.isEmpty()) return 0
+
+        val suggestions = engine.extractGlossarySuggestions(rawTexts, config)
+        if (suggestions.isEmpty()) return 0
+
+        val currentJson = readerPreferences.autoTranslateMangaGlossaries.get()
+        val existingRaw = ReaderGlossaryProcessor.readMangaGlossary(currentJson, mangaId)
+        val existingKeys = ReaderGlossaryProcessor.parseEntries("", existingRaw).map { it.source }.toSet()
+        val fresh = suggestions.filter { (src, _) -> src !in existingKeys }
+        if (fresh.isEmpty()) return 0
+
+        val addition = fresh.joinToString("\n") { (s, d) -> "$s=$d" }
+        val merged = if (existingRaw.isBlank()) addition else "$existingRaw\n$addition"
+        val updatedJson = ReaderGlossaryProcessor.writeMangaGlossary(currentJson, mangaId, merged)
+        readerPreferences.autoTranslateMangaGlossaries.set(updatedJson)
+        return fresh.size
+    }
+
+    /**
+     * 2-Stage Pipelined Batch Chapter Translation (OCR page N+1 while translating page N,
+     * with multi-page LLM prompt batching when using Gemini / OpenAI / Local Ollama).
      */
     fun batchTranslateChapter(
         pages: List<ReaderPage>,
@@ -496,9 +614,8 @@ class ReaderPageTranslator(
             _batchProgress.value = ChapterTranslateProgress(chapterName, 0, total, isRunning = true)
             var done = 0
             try {
-                for (page in allPages) {
-                    val _ = ensurePageTranslatedPermanently(page, config)
-                    done++
+                runPipelinedBatch(allPages, config) { completed, _ ->
+                    done = completed
                     _batchProgress.value = ChapterTranslateProgress(chapterName, done, total, isRunning = true)
                 }
             } finally {
@@ -509,9 +626,78 @@ class ReaderPageTranslator(
     }
 
     /**
+     * Optional hook invoked by Downloader when a chapter download completes:
+     * queues the freshly downloaded chapter for automatic offline translation if enabled.
+     */
+    fun enqueueAutoTranslateDownloadedChapter(
+        manga: Manga,
+        source: Source,
+        chapter: Chapter,
+        downloadProvider: DownloadProvider,
+    ) {
+        if (!readerPreferences.autoTranslateOnDownload.get()) return
+        if (!isEnabledForManga(manga.id)) return
+        val config = currentConfig(manga.id).copy(enabled = true)
+        if (isMeteredRestricted(config)) return
+
+        preloadScope.launch {
+            autoDownloadMutex.withLock {
+                val readerChapter = ReaderChapter(chapter)
+                val chapterFile = downloadProvider.findChapterDir(
+                    chapter.name,
+                    chapter.scanlator,
+                    chapter.url,
+                    manga.title,
+                    source,
+                ) ?: return@withLock
+                val loader: PageLoader = if (chapterFile.isFile) {
+                    ArchivePageLoader(chapterFile.archiveReader(context))
+                } else {
+                    DirectoryPageLoader(chapterFile)
+                }
+                try {
+                    readerChapter.pageLoader = loader
+                    val pages = withContext(Dispatchers.IO) {
+                        loader.getPages().onEach { it.chapter = readerChapter }
+                    }
+                    if (pages.isEmpty()) return@withLock
+                    notifyBatchProgress(
+                        title = "Auto-translating ${manga.title}",
+                        text = "${chapter.name}: 0 / ${pages.size} pages",
+                        progress = 0,
+                        max = pages.size,
+                        ongoing = true,
+                    )
+                    runPipelinedBatch(pages, config) { done, total ->
+                        if (done == total || done % 3 == 0) {
+                            notifyBatchProgress(
+                                title = "Auto-translating ${manga.title}",
+                                text = "${chapter.name}: $done / $total pages",
+                                progress = done,
+                                max = total,
+                                ongoing = true,
+                            )
+                        }
+                    }
+                    notifyBatchProgress(
+                        title = "Translated ${manga.title}",
+                        text = "${chapter.name} ready offline (${pages.size} pages)",
+                        progress = 0,
+                        max = 0,
+                        ongoing = false,
+                    )
+                } catch (e: Throwable) {
+                    logcat(LogPriority.WARN, e) { "Auto-translate on download failed for ${chapter.name}" }
+                } finally {
+                    loader.recycle()
+                }
+            }
+        }
+    }
+
+    /**
      * Background multi-chapter batch translation invoked from the Manga Details screen.
-     * Supports both downloaded chapters and Local source chapters, saving redrawn pages directly
-     * into Mihon Lens's permanent offline cache with live Android notification progress.
+     * Uses 2-stage pipelining + multi-page LLM batching with a cancellable Android progress notification.
      */
     fun batchTranslateDownloadedChapters(
         manga: Manga,
@@ -579,7 +765,6 @@ class ReaderPageTranslator(
                         if (pages.isEmpty()) continue
 
                         val pageTotal = pages.size
-                        var pageDone = 0
                         _batchProgress.value = ChapterTranslateProgress(
                             chapterName = "${chapter.name} (${chaptersDone + 1}/$totalChapters)",
                             done = 0,
@@ -594,10 +779,8 @@ class ReaderPageTranslator(
                             ongoing = true,
                         )
 
-                        for (page in pages) {
-                            val resultFile = ensurePageTranslatedPermanently(page, config)
-                            if (resultFile != null) totalPagesTranslated++
-                            pageDone++
+                        runPipelinedBatch(pages, config) { pageDone, _ ->
+                            totalPagesTranslated++
                             _batchProgress.value = ChapterTranslateProgress(
                                 chapterName = "${chapter.name} (${chaptersDone + 1}/$totalChapters)",
                                 done = pageDone,
@@ -639,6 +822,218 @@ class ReaderPageTranslator(
         }
     }
 
+    private data class PreparedBatchPage(
+        val page: ReaderPage,
+        val key: String,
+        val contentHash: String?,
+        val bitmap: Bitmap?,
+        val bubbles: List<ReaderMergedBubble>,
+        val alreadyDone: Boolean,
+    )
+
+    /**
+     * 2-stage bounded producer-consumer pipeline:
+     * - Stage 1 (Producer on Default/IO): loads bytes, checks cache/content-hash, decodes mutable bitmap, runs OCR
+     * - Stage 2 (Consumer): runs translation (multi-page LLM batched when using non-Vision LLM) + in-place redraw + save
+     */
+    private suspend fun runPipelinedBatch(
+        pages: List<ReaderPage>,
+        config: ReaderTranslateConfig,
+        onPageDone: (done: Int, total: Int) -> Unit,
+    ) = coroutineScope {
+        val total = pages.size
+        val channel = Channel<PreparedBatchPage>(capacity = 2)
+        val allowVision = !isMeteredRestricted(config) && config.effectiveVisionMode
+        val canMultiPageLlm = !allowVision &&
+            (
+                config.engine == TranslateEngine.GEMINI ||
+                    config.engine == TranslateEngine.OPENAI ||
+                    config.engine == TranslateEngine.LOCAL_OLLAMA
+                )
+
+        val producer = launch(Dispatchers.Default) {
+            try {
+                for (page in pages) {
+                    val key = pageCacheKey(page, config)
+                    if (hasEmptyMarker(key) || findExistingImageInDir(savedDir, key) != null) {
+                        channel.send(PreparedBatchPage(page, key, null, null, emptyList(), alreadyDone = true))
+                        continue
+                    }
+                    val existingTemp = findExistingImageInDir(cacheDir, key)
+                    if (existingTemp != null) {
+                        val destImg = File(savedDir, "$key.${existingTemp.extension}")
+                        withContext(Dispatchers.IO) {
+                            val _ = existingTemp.copyTo(destImg, overwrite = true)
+                            val tempMeta = cacheMetaFile(key)
+                            if (tempMeta.exists()) {
+                                val _ = tempMeta.copyTo(savedMetaFile(key), overwrite = true)
+                            }
+                        }
+                        channel.send(PreparedBatchPage(page, key, null, null, emptyList(), alreadyDone = true))
+                        continue
+                    }
+
+                    if (page.status != Page.State.Ready) {
+                        page.chapter.pageLoader?.loadPage(page)
+                        val _ = withTimeoutOrNull(15_000L) {
+                            page.statusFlow.first { it == Page.State.Ready || it is Page.State.Error }
+                        }
+                    }
+                    val streamFn = page.stream
+                    if (page.status != Page.State.Ready || streamFn == null) {
+                        channel.send(PreparedBatchPage(page, key, null, null, emptyList(), alreadyDone = true))
+                        continue
+                    }
+
+                    val bytes = withContext(Dispatchers.IO) {
+                        runCatching { streamFn().use { it.readBytes() } }.getOrNull()
+                    }
+                    if (bytes == null || bytes.isEmpty() || ImageUtil.isAnimatedAndSupported(Buffer().write(bytes))) {
+                        channel.send(PreparedBatchPage(page, key, null, null, emptyList(), alreadyDone = true))
+                        continue
+                    }
+
+                    val contentHash = computeContentHash(bytes, config)
+                    val reused = tryReuseByContentHash(contentHash, savedFile(key), savedMetaFile(key))
+                    if (reused != null) {
+                        channel.send(PreparedBatchPage(page, key, contentHash, null, emptyList(), alreadyDone = true))
+                        continue
+                    }
+
+                    val bitmap = decodeSafeBitmap(bytes)
+                    if (bitmap == null) {
+                        channel.send(PreparedBatchPage(page, key, contentHash, null, emptyList(), alreadyDone = true))
+                        continue
+                    }
+                    val bubbles = runCatching {
+                        engine.recognizeBubbles(bitmap, config, maxSmallBoosts = computeAdaptiveBoostBudget())
+                    }.getOrDefault(emptyList())
+                    if (bubbles.isEmpty()) {
+                        bitmap.recycle()
+                        writeEmptyMarker(savedEmptyFile(key))
+                        channel.send(PreparedBatchPage(page, key, contentHash, null, emptyList(), alreadyDone = true))
+                    } else {
+                        channel.send(PreparedBatchPage(page, key, contentHash, bitmap, bubbles, alreadyDone = false))
+                    }
+                }
+            } finally {
+                val _ = channel.close()
+            }
+        }
+
+        var done = 0
+        val pendingGroup = ArrayList<PreparedBatchPage>(3)
+
+        suspend fun flushPendingGroup() {
+            if (pendingGroup.isEmpty()) return
+            try {
+                if (pendingGroup.size >= 2 && canMultiPageLlm) {
+                    val (perPageTx, label) = engine.translateMultiPageBatch(
+                        pendingGroup.map { it.bubbles },
+                        config,
+                    )
+                    for (idx in pendingGroup.indices) {
+                        val item = pendingGroup[idx]
+                        val tx = perPageTx.getOrElse(idx) { item.bubbles.map { it.text } }
+                        finishPreparedPage(item, tx, label, config)
+                        done++
+                        onPageDone(done, total)
+                    }
+                } else {
+                    for (item in pendingGroup) {
+                        val bmp = item.bitmap ?: continue
+                        val batchRes = engine.translateBubbles(
+                            bitmap = bmp,
+                            bubbles = item.bubbles,
+                            config = config,
+                            allowVisionUpload = !isMeteredRestricted(config),
+                        )
+                        finishPreparedPage(item, batchRes.translations, batchRes.engineLabel, config)
+                        done++
+                        onPageDone(done, total)
+                    }
+                }
+            } finally {
+                for (item in pendingGroup) {
+                    val bmp = item.bitmap
+                    if (bmp != null && !bmp.isRecycled) bmp.recycle()
+                }
+                pendingGroup.clear()
+            }
+        }
+
+        try {
+            for (prepared in channel) {
+                if (prepared.alreadyDone) {
+                    flushPendingGroup()
+                    done++
+                    onPageDone(done, total)
+                } else if (canMultiPageLlm) {
+                    pendingGroup.add(prepared)
+                    val totalBubbles = pendingGroup.sumOf { it.bubbles.size }
+                    if (pendingGroup.size >= 3 || totalBubbles >= 28) {
+                        flushPendingGroup()
+                    }
+                } else {
+                    pendingGroup.add(prepared)
+                    flushPendingGroup()
+                }
+            }
+            flushPendingGroup()
+        } finally {
+            producer.cancel()
+            for (item in pendingGroup) {
+                val bmp = item.bitmap
+                if (bmp != null && !bmp.isRecycled) bmp.recycle()
+            }
+            pendingGroup.clear()
+        }
+    }
+
+    private suspend fun finishPreparedPage(
+        item: PreparedBatchPage,
+        translations: List<String>,
+        engineLabel: String,
+        config: ReaderTranslateConfig,
+    ) {
+        val bitmap = item.bitmap ?: return
+        val destFile = savedFile(item.key)
+        val destMeta = savedMetaFile(item.key)
+        val redrawn = ReaderBubbleRedrawer.redrawPage(
+            context = context,
+            rawBitmap = bitmap,
+            bubbles = item.bubbles,
+            translations = translations,
+            config = config,
+            inPlace = true,
+        )
+        if (redrawn == null) {
+            withContext(Dispatchers.IO) { writeEmptyMarker(savedEmptyFile(item.key)) }
+            return
+        }
+        try {
+            withContext(Dispatchers.IO) {
+                writeAtomicImage(redrawn, destFile)
+                val records = item.bubbles.mapIndexed { idx, b ->
+                    SavedBubbleRecord(
+                        left = b.left,
+                        top = b.top,
+                        right = b.right,
+                        bottom = b.bottom,
+                        isVerticalOrigin = b.isVerticalOrigin,
+                        originalText = b.text,
+                        translatedText = translations.getOrElse(idx) { b.text },
+                        isSfx = b.isSfx,
+                    )
+                }
+                writeAtomicMeta(PageTranslationMetadata(item.page.index, engineLabel, records), destMeta)
+                item.contentHash?.let { recordContentHashRef(it, destFile, destMeta) }
+            }
+        } finally {
+            if (redrawn !== bitmap && !redrawn.isRecycled) redrawn.recycle()
+        }
+    }
+
     private fun notifyBatchProgress(
         title: String,
         text: String,
@@ -661,16 +1056,17 @@ class ReaderPageTranslator(
             setAutoCancel(!ongoing)
             if (ongoing) {
                 setProgress(max, progress, max <= 0)
+                addAction(
+                    android.R.drawable.ic_menu_close_clear_cancel,
+                    "Cancel",
+                    NotificationReceiver.cancelTranslatePendingBroadcast(context, NOTIFICATION_ID_BATCH_TRANSLATE),
+                )
             } else {
                 setProgress(0, 0, false)
             }
         }
     }
 
-    /**
-     * Translates any remaining pages of the chapter and exports a clean .cbz archive directly to
-     * Android's Downloads/MihonLens/<MangaTitle>/<ChapterName>.cbz (readable in any comic app or Local source).
-     */
     fun exportTranslatedChapterCbz(
         pages: List<ReaderPage>,
         mangaTitle: String,
@@ -732,10 +1128,6 @@ class ReaderPageTranslator(
         }
     }
 
-    /**
-     * Imports a user-supplied .ttf or .otf comic font into app-private storage, validating it via Android's
-     * Typeface loader before activating [TranslateFontStyle.CUSTOM].
-     */
     suspend fun importCustomFont(uri: Uri): Boolean = withContext(Dispatchers.IO) {
         runCatching {
             val dest = ReaderBubbleRedrawer.customFontFile(context)
@@ -774,9 +1166,6 @@ class ReaderPageTranslator(
         }.getOrDefault(false)
     }
 
-    /**
-     * Exports global + all per-series glossaries to Downloads/MihonLens/mangalens_glossaries.json.
-     */
     suspend fun exportGlossariesToDownloads(): String? = withContext(Dispatchers.IO) {
         runCatching {
             val jsonText = ReaderGlossaryProcessor.exportBackupJson(
@@ -810,10 +1199,6 @@ class ReaderPageTranslator(
         }.getOrNull()
     }
 
-    /**
-     * Imports a previously exported glossary JSON backup, merging non-empty entries without wiping existing ones.
-     * Returns total series glossaries imported (plus 1 if global glossary updated), or -1 if invalid.
-     */
     suspend fun importGlossariesFromUri(uri: Uri): Int = withContext(Dispatchers.IO) {
         runCatching {
             val raw = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
@@ -870,6 +1255,7 @@ class ReaderPageTranslator(
         config: ReaderTranslateConfig,
     ): File? {
         val key = pageCacheKey(page, config)
+        if (hasEmptyMarker(key)) return null
         val existingSaved = findExistingImageInDir(savedDir, key)
         if (existingSaved != null) return existingSaved
 
@@ -953,6 +1339,7 @@ class ReaderPageTranslator(
         batchJob?.cancel()
         batchJob = null
         _batchProgress.value = null
+        context.cancelNotification(NOTIFICATION_ID_BATCH_TRANSLATE)
     }
 
     fun clearCache(includePermanentSaved: Boolean = false) {
@@ -1008,8 +1395,10 @@ class ReaderPageTranslator(
         config: ReaderTranslateConfig,
         permanent: Boolean,
     ): File? {
+        if (hasEmptyMarker(key)) return null
         val targetFile = if (permanent) savedFile(key) else cacheFile(key)
         val targetMeta = if (permanent) savedMetaFile(key) else cacheMetaFile(key)
+        val targetEmpty = if (permanent) savedEmptyFile(key) else cacheEmptyFile(key)
         val existing = findCachedFile(key)
         if (existing != null) {
             if (permanent && existing.parentFile != savedDir) {
@@ -1023,8 +1412,6 @@ class ReaderPageTranslator(
             return existing
         }
 
-        // Content-hash deduplication: if the exact same scan was already translated on another mirror/chapter,
-        // reuse its redrawn output in ~2 ms with zero OCR or API calls.
         val contentHash = computeContentHash(rawBytes, config)
         val reused = tryReuseByContentHash(contentHash, targetFile, targetMeta)
         if (reused != null) return reused
@@ -1038,6 +1425,7 @@ class ReaderPageTranslator(
                         config = config,
                         destFile = targetFile,
                         destMetaFile = targetMeta,
+                        destEmptyFile = targetEmpty,
                         permanent = permanent,
                     )
                     if (result != null) {
@@ -1060,6 +1448,7 @@ class ReaderPageTranslator(
         config: ReaderTranslateConfig,
         destFile: File,
         destMetaFile: File,
+        destEmptyFile: File,
         permanent: Boolean,
     ): File? {
         val bitmap = decodeSafeBitmap(rawBytes) ?: return null
@@ -1069,7 +1458,10 @@ class ReaderPageTranslator(
                 config = config,
                 maxSmallBoosts = computeAdaptiveBoostBudget(),
             )
-            if (bubbles.isEmpty()) return null
+            if (bubbles.isEmpty()) {
+                withContext(Dispatchers.IO) { writeEmptyMarker(destEmptyFile) }
+                return null
+            }
 
             val batchResult = engine.translateBubbles(
                 bitmap = bitmap,
@@ -1086,7 +1478,12 @@ class ReaderPageTranslator(
                 bubbles = bubbles,
                 translations = translations,
                 config = config,
+                inPlace = true,
             )
+            if (redrawn == null) {
+                withContext(Dispatchers.IO) { writeEmptyMarker(destEmptyFile) }
+                return null
+            }
 
             try {
                 withContext(Dispatchers.IO) {
@@ -1108,7 +1505,7 @@ class ReaderPageTranslator(
                 }
                 destFile
             } finally {
-                if (!redrawn.isRecycled) redrawn.recycle()
+                if (redrawn !== bitmap && !redrawn.isRecycled) redrawn.recycle()
             }
         } catch (e: Throwable) {
             logcat(LogPriority.WARN, e) { "MangaLens page translation failed; falling back to original" }
@@ -1163,6 +1560,13 @@ class ReaderPageTranslator(
         val _ = tmp.renameTo(destFile)
     }
 
+    private fun writeEmptyMarker(file: File) {
+        val _ = runCatching {
+            file.parentFile?.let { val _ = it.mkdirs() }
+            val _ = file.createNewFile()
+        }
+    }
+
     private fun decodeSafeBitmap(bytes: ByteArray): Bitmap? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         val _ = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
@@ -1181,6 +1585,22 @@ class ReaderPageTranslator(
         val opts = BitmapFactory.Options().apply {
             inSampleSize = sample
             inPreferredConfig = Bitmap.Config.ARGB_8888
+            inMutable = true
+        }
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+    }
+
+    private fun decodePreviewBitmap(bytes: ByteArray): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        val _ = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        val w = bounds.outWidth
+        val h = bounds.outHeight
+        if (w <= 0 || h <= 0) return null
+        var sample = 1
+        while (w / sample > 1600 || h / sample > 2400) sample *= 2
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.ARGB_8888
         }
         return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
     }
@@ -1192,10 +1612,6 @@ class ReaderPageTranslator(
         return digest.take(12).joinToString("") { "%02x".format(it) }
     }
 
-    /**
-     * Fast sampled content fingerprint (head 4KB + middle 4KB + tail 4KB + byte length + config fingerprint)
-     * so identical scans served from another mirror hit the cache in ~2 ms.
-     */
     private fun computeContentHash(rawBytes: ByteArray, config: ReaderTranslateConfig): String {
         val md = MessageDigest.getInstance("SHA-256")
         val n = rawBytes.size
@@ -1247,6 +1663,9 @@ class ReaderPageTranslator(
         }
     }
 
+    private fun hasEmptyMarker(key: String): Boolean =
+        savedEmptyFile(key).exists() || cacheEmptyFile(key).exists()
+
     private fun findExistingImageInDir(dir: File, key: String): File? {
         val webp = File(dir, "$key.webp")
         if (webp.exists() && webp.length() > 0L) return webp
@@ -1259,6 +1678,7 @@ class ReaderPageTranslator(
         val _ = File(dir, "$key.webp").delete()
         val _ = File(dir, "$key.jpg").delete()
         val _ = File(dir, "$key.json").delete()
+        val _ = File(dir, "$key.empty").delete()
     }
 
     private fun findCachedFile(key: String): File? {
@@ -1277,9 +1697,11 @@ class ReaderPageTranslator(
 
     private fun cacheFile(key: String): File = File(cacheDir, "$key.$imageExt")
     private fun cacheMetaFile(key: String): File = File(cacheDir, "$key.json")
+    private fun cacheEmptyFile(key: String): File = File(cacheDir, "$key.empty")
 
     private fun savedFile(key: String): File = File(savedDir, "$key.$imageExt")
     private fun savedMetaFile(key: String): File = File(savedDir, "$key.json")
+    private fun savedEmptyFile(key: String): File = File(savedDir, "$key.empty")
 
     private fun trimDiskCacheIfNeeded() {
         val maxBytes = readerPreferences.autoTranslateCacheMaxMb.get().coerceIn(50, 1000) * 1024L * 1024L

@@ -40,6 +40,7 @@ object ReaderBubbleRedrawer {
         NORMAL,
         SHOUT,
         THOUGHT,
+        NARRATION,
         SFX,
     }
 
@@ -55,6 +56,8 @@ object ReaderBubbleRedrawer {
         val isSfx: Boolean = false,
         val rowLeftFrac: FloatArray? = null,
         val rowRightFrac: FloatArray? = null,
+        val fontScalePercent: Int = 100,
+        val styleOverride: String = "auto",
     ) {
         val usesCleanPaperFill: Boolean get() = shape != BubbleShape.ARTWORK
     }
@@ -70,20 +73,31 @@ object ReaderBubbleRedrawer {
         return f.exists() && f.length() > 1024L
     }
 
+    /**
+     * Cleans and redraws all located speech bubbles onto the page.
+     * When [inPlace] is true and [rawBitmap] is already mutable ARGB_8888, mutates it directly
+     * to halve peak RAM on giant webtoon strips. Returns null if no valid bubbles remain to draw.
+     */
     fun redrawPage(
         context: Context,
         rawBitmap: Bitmap,
         bubbles: List<ReaderMergedBubble>,
         translations: List<String>,
         config: ReaderTranslateConfig,
-    ): Bitmap {
+        inPlace: Boolean = false,
+    ): Bitmap? {
         val located = bubbles.mapIndexedNotNull { idx, b ->
             val translated = translations.getOrNull(idx)?.trim().orEmpty()
             if (translated.isEmpty()) return@mapIndexedNotNull null
-            val item = locateBubble(rawBitmap, Rect(b.left, b.top, b.right, b.bottom), translated, b.isSfx)
+            val baseItem = locateBubble(rawBitmap, Rect(b.left, b.top, b.right, b.bottom), translated, b.isSfx)
+            val item = baseItem.copy(
+                fontScalePercent = b.fontScalePercent,
+                styleOverride = b.styleOverride,
+            )
             // Skip tiny isolated 1-char non-bubble artwork glitches (stray lines/digits on clothes or walls)
             if (item.shape == BubbleShape.ARTWORK &&
                 !b.isSfx &&
+                b.styleOverride == "auto" &&
                 b.text.length == 1 &&
                 translated.length <= 2 &&
                 !translated.contains('!') &&
@@ -93,9 +107,13 @@ object ReaderBubbleRedrawer {
             }
             item
         }
-        if (located.isEmpty()) return rawBitmap.copy(Bitmap.Config.ARGB_8888, false)
+        if (located.isEmpty()) return null
 
-        val output = rawBitmap.copy(Bitmap.Config.ARGB_8888, true)
+        val output = if (inPlace && rawBitmap.isMutable && rawBitmap.config == Bitmap.Config.ARGB_8888) {
+            rawBitmap
+        } else {
+            rawBitmap.copy(Bitmap.Config.ARGB_8888, true)
+        }
         val w = output.width
         val h = output.height
 
@@ -110,11 +128,12 @@ object ReaderBubbleRedrawer {
 
         val canvas = Canvas(output)
         val typeface = resolveTypeface(context, config.fontStyle)
+        val narrationTypeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         val scale = (config.fontScalePercent.coerceIn(70, 150)) / 100f
         val placedArtworkRects = ArrayList<Rect>()
 
         for (item in located) {
-            typesetBubble(canvas, w, h, item, typeface, config.allCaps, scale, placedArtworkRects)
+            typesetBubble(canvas, w, h, item, typeface, narrationTypeface, config.allCaps, scale, placedArtworkRects)
         }
 
         return output
@@ -710,42 +729,83 @@ object ReaderBubbleRedrawer {
         return if (total > 0) hits.toFloat() / total else 0f
     }
 
+    /**
+     * Cleans open / broken-outline / spiky starburst bubbles cleanly:
+     * - Tight OCR interior is smoothly wiped with paper tone (zero leftover kanji/furigana)
+     * - Outer halo selectively erases only text-polarity ink pixels (+2px dilated) so nearby hair
+     *   strands, panel borders, or starburst spikes remain crisp and untouched.
+     */
     private fun cleanOpenBubbleDirtyRect(bitmap: Bitmap, imgW: Int, imgH: Int, item: LocatedBubble) {
-        val padX = max(6, (item.ocrRect.width() * 0.14f).toInt())
-        val padY = max(5, (item.ocrRect.height() * 0.12f).toInt())
+        val padX = max(8, (item.ocrRect.width() * 0.14f).toInt())
+        val padY = max(6, (item.ocrRect.height() * 0.12f).toInt())
         val left = (item.ocrRect.left - padX).coerceAtLeast(0)
         val top = (item.ocrRect.top - padY).coerceAtLeast(0)
         val right = (item.ocrRect.right + padX).coerceAtMost(imgW)
         val bottom = (item.ocrRect.bottom + padY).coerceAtMost(imgH)
         val rw = right - left
         val rh = bottom - top
-        if (rw < 4 || rh < 4) return
+        if (rw < 6 || rh < 6) return
 
         val roiPx = IntArray(rw * rh)
         bitmap.getPixels(roiPx, 0, rw, left, top, rw, rh)
+
+        val fillLuma = luma(item.fillColor)
+        val fillR = Color.red(item.fillColor)
+        val fillG = Color.green(item.fillColor)
+        val fillB = Color.blue(item.fillColor)
+
+        val coreL = (item.ocrRect.left - left - 2).coerceIn(1, rw - 2)
+        val coreT = (item.ocrRect.top - top - 2).coerceIn(1, rh - 2)
+        val coreR = (item.ocrRect.right - left + 2).coerceIn(coreL, rw - 2)
+        val coreB = (item.ocrRect.bottom - top + 2).coerceIn(coreT, rh - 2)
+
+        // Identify dark/light ink strokes inside core + immediate furigana right margin
+        val furiganaR = (coreR + min(padX, 14)).coerceAtMost(rw - 2)
+        val rawErase = BooleanArray(rw * rh)
+        for (y in coreT..coreB) {
+            val row = y * rw
+            for (x in coreL..furiganaR) {
+                val p = roiPx[row + x]
+                val lum = luma(p)
+                val isInk = if (fillLuma >= 128) lum < fillLuma - 28 else lum > fillLuma + 28
+                if (isInk || x <= coreR) {
+                    rawErase[row + x] = true
+                }
+            }
+        }
+
+        // Dilate ink mask by 2px to catch anti-aliased glyph halos without touching outer artwork
+        val erase = BooleanArray(rw * rh)
+        for (y in 2 until rh - 2) {
+            for (x in 2 until rw - 2) {
+                if (!rawErase[y * rw + x]) continue
+                for (dy in -2..2) {
+                    val rOff = (y + dy) * rw
+                    for (dx in -2..2) {
+                        erase[rOff + x + dx] = true
+                    }
+                }
+            }
+        }
 
         val cx = rw / 2f
         val cy = rh / 2f
         val rx = max(8f, rw / 2f)
         val ry = max(8f, rh / 2f)
-        val fillR = Color.red(item.fillColor)
-        val fillG = Color.green(item.fillColor)
-        val fillB = Color.blue(item.fillColor)
 
         for (y in 0 until rh) {
             val ny = (y - cy) / ry
             val ny2 = ny * ny
-            if (ny2 > 1f) continue
             val row = y * rw
             for (x in 0 until rw) {
+                val pIdx = row + x
+                if (!erase[pIdx]) continue
                 val nx = (x - cx) / rx
                 val dist2 = nx * nx + ny2
-                if (dist2 > 1f) continue
-                val pIdx = row + x
-                if (dist2 <= 0.72f) {
+                if (dist2 <= 0.78f || (x in coreL..coreR && y in coreT..coreB)) {
                     roiPx[pIdx] = item.fillColor
                 } else {
-                    val alpha = ((1f - dist2) / 0.28f).coerceIn(0f, 1f)
+                    val alpha = ((1.05f - dist2) / 0.27f).coerceIn(0f, 1f)
                     val old = roiPx[pIdx]
                     roiPx[pIdx] = Color.rgb(
                         (fillR * alpha + Color.red(old) * (1f - alpha)).roundToInt(),
@@ -758,8 +818,14 @@ object ReaderBubbleRedrawer {
         bitmap.setPixels(roiPx, 0, rw, left, top, rw, rh)
     }
 
+    /**
+     * Screentone/texture-aware artwork text removal on a tight dirty-rect ROI:
+     * - Detects halftone screentones & speed-lines via perimeter local contrast transitions
+     * - Uses a fast 5x5 exemplar patch-copy inpainter on textured artwork (preserving crisp screentone dots
+     *   & speed lines), and weighted inward edge-diffusion on smooth gradients.
+     */
     private fun inpaintArtworkTextDirtyRect(bitmap: Bitmap, imgW: Int, imgH: Int, item: LocatedBubble) {
-        val pad = 7
+        val pad = 9
         val roi = Rect(
             (item.ocrRect.left - pad).coerceAtLeast(0),
             (item.ocrRect.top - pad).coerceAtLeast(0),
@@ -768,27 +834,38 @@ object ReaderBubbleRedrawer {
         )
         val rw = roi.width()
         val rh = roi.height()
-        if (rw < 6 || rh < 6) return
+        if (rw < 8 || rh < 8) return
 
         val work = IntArray(rw * rh)
         bitmap.getPixels(work, 0, rw, roi.left, roi.top, rw, rh)
 
         var sumL = 0L
         var cntL = 0
+        var highFreqTransitions = 0
+        var prevL = luma(work[0])
         for (rx in 0 until rw) {
-            sumL += luma(work[rx]) + luma(work[(rh - 1) * rw + rx])
+            val topL = luma(work[rx])
+            val botL = luma(work[(rh - 1) * rw + rx])
+            if (abs(topL - prevL) >= 24) highFreqTransitions++
+            prevL = topL
+            sumL += topL + botL
             cntL += 2
         }
         for (ry in 1 until rh - 1) {
-            sumL += luma(work[ry * rw]) + luma(work[ry * rw + rw - 1])
+            val lL = luma(work[ry * rw])
+            val rL = luma(work[ry * rw + rw - 1])
+            if (abs(lL - prevL) >= 24) highFreqTransitions++
+            prevL = lL
+            sumL += lL + rL
             cntL += 2
         }
         val avgBg = (sumL / max(1, cntL)).toInt()
+        val isTexturedScreentone = (highFreqTransitions.toFloat() / max(1, cntL)) > 0.14f && rw * rh <= 160_000
 
-        val iL = (item.ocrRect.left - roi.left).coerceIn(2, rw - 3)
-        val iT = (item.ocrRect.top - roi.top).coerceIn(2, rh - 3)
-        val iR = (item.ocrRect.right - roi.left).coerceIn(iL, rw - 3)
-        val iB = (item.ocrRect.bottom - roi.top).coerceIn(iT, rh - 3)
+        val iL = (item.ocrRect.left - roi.left).coerceIn(3, rw - 4)
+        val iT = (item.ocrRect.top - roi.top).coerceIn(3, rh - 4)
+        val iR = (item.ocrRect.right - roi.left).coerceIn(iL, rw - 4)
+        val iB = (item.ocrRect.bottom - roi.top).coerceIn(iT, rh - 4)
 
         val rawMask = BooleanArray(rw * rh)
         var found = 0
@@ -821,9 +898,108 @@ object ReaderBubbleRedrawer {
         }
 
         val known = BooleanArray(rw * rh) { !mask[it] }
+
+        if (isTexturedScreentone) {
+            // Collect up to 24 clean 5x5 exemplar patch centers from the known perimeter
+            val exemplars = ArrayList<Pair<Int, Int>>(24)
+            fun isClean5x5(cx: Int, cy: Int): Boolean {
+                if (cx < 2 || cx >= rw - 2 || cy < 2 || cy >= rh - 2) return false
+                for (dy in -2..2) {
+                    val rOff = (cy + dy) * rw
+                    for (dx in -2..2) {
+                        if (!known[rOff + cx + dx]) return false
+                    }
+                }
+                return true
+            }
+            val stepX = max(3, rw / 8)
+            val stepY = max(3, rh / 8)
+            var sx = 3
+            while (sx < rw - 3 && exemplars.size < 24) {
+                if (isClean5x5(sx, 3)) exemplars.add(sx to 3)
+                if (exemplars.size < 24 && isClean5x5(sx, rh - 4)) exemplars.add(sx to (rh - 4))
+                sx += stepX
+            }
+            var sy = 3
+            while (sy < rh - 3 && exemplars.size < 24) {
+                if (isClean5x5(3, sy)) exemplars.add(3 to sy)
+                if (exemplars.size < 24 && isClean5x5(rw - 4, sy)) exemplars.add((rw - 4) to sy)
+                sy += stepY
+            }
+
+            if (exemplars.size >= 4) {
+                val origSnapshot = work.clone()
+                val nextWork = work.clone()
+                val nextKnown = known.clone()
+
+                for (pass in 0 until 20) {
+                    var remaining = 0
+                    System.arraycopy(known, 0, nextKnown, 0, known.size)
+                    System.arraycopy(work, 0, nextWork, 0, work.size)
+
+                    for (ry in 2 until rh - 2) {
+                        val base = ry * rw
+                        for (rx in 2 until rw - 2) {
+                            val idx = base + rx
+                            if (known[idx]) continue
+                            remaining++
+
+                            // Only fill frontier pixels that have at least 2 known 4-neighbors
+                            var knownAdj = 0
+                            if (known[idx - 1]) knownAdj++
+                            if (known[idx + 1]) knownAdj++
+                            if (known[idx - rw]) knownAdj++
+                            if (known[idx + rw]) knownAdj++
+                            if (knownAdj == 0) continue
+
+                            var bestExX = exemplars[0].first
+                            var bestExY = exemplars[0].second
+                            var bestErr = Int.MAX_VALUE
+
+                            for ((exX, exY) in exemplars) {
+                                var err = 0
+                                var comps = 0
+                                for (dy in -2..2) {
+                                    val tRow = (ry + dy) * rw
+                                    val eRow = (exY + dy) * rw
+                                    for (dx in -2..2) {
+                                        val tIdx = tRow + rx + dx
+                                        if (known[tIdx]) {
+                                            val tc = work[tIdx]
+                                            val ec = origSnapshot[eRow + exX + dx]
+                                            err += abs(Color.red(tc) - Color.red(ec)) +
+                                                abs(Color.green(tc) - Color.green(ec)) +
+                                                abs(Color.blue(tc) - Color.blue(ec))
+                                            comps++
+                                        }
+                                    }
+                                }
+                                if (comps > 0) {
+                                    val normErr = err / comps
+                                    if (normErr < bestErr) {
+                                        bestErr = normErr
+                                        bestExX = exX
+                                        bestExY = exY
+                                    }
+                                }
+                            }
+                            nextWork[idx] = origSnapshot[bestExY * rw + bestExX]
+                            nextKnown[idx] = true
+                        }
+                    }
+                    System.arraycopy(nextWork, 0, work, 0, work.size)
+                    System.arraycopy(nextKnown, 0, known, 0, known.size)
+                    if (remaining == 0) break
+                }
+
+                bitmap.setPixels(work, 0, rw, roi.left, roi.top, rw, rh)
+                return
+            }
+        }
+
+        // Smooth gradient fallback: weighted inward edge-diffusion
         val nextKnown = BooleanArray(rw * rh)
         val nextWork = work.clone()
-
         for (pass in 0 until 24) {
             var remaining = 0
             System.arraycopy(known, 0, nextKnown, 0, known.size)
@@ -868,7 +1044,14 @@ object ReaderBubbleRedrawer {
     }
 
     private fun detectTone(item: LocatedBubble): TextTone {
+        when (item.styleOverride) {
+            "shout" -> return TextTone.SHOUT
+            "thought" -> return TextTone.THOUGHT
+            "narration" -> return TextTone.NARRATION
+            "sfx" -> return TextTone.SFX
+        }
         if (item.isSfx) return TextTone.SFX
+        if (item.shape == BubbleShape.RECTANGLE) return TextTone.NARRATION
         val trimmed = item.translatedText.trim()
         if ((trimmed.startsWith("(") && trimmed.endsWith(")")) ||
             trimmed.startsWith("...") ||
@@ -889,12 +1072,13 @@ object ReaderBubbleRedrawer {
         imgH: Int,
         item: LocatedBubble,
         typeface: Typeface,
+        narrationTypeface: Typeface,
         allCaps: Boolean,
-        scale: Float,
+        globalScale: Float,
         placedArtworkRects: MutableList<Rect>,
     ) {
         val tone = detectTone(item)
-        val text = if (allCaps || tone == TextTone.SFX) {
+        val text = if ((allCaps && tone != TextTone.NARRATION) || tone == TextTone.SFX) {
             item.translatedText.uppercase(Locale.getDefault())
         } else {
             item.translatedText
@@ -918,10 +1102,13 @@ object ReaderBubbleRedrawer {
         val availW = max(20, targetRect.width() - padH * 2)
         val availH = max(20, targetRect.height() - padV * 2)
 
+        val bubbleScale = (item.fontScalePercent.coerceIn(70, 150)) / 100f
+        val scale = (globalScale * bubbleScale).coerceIn(0.6f, 2.0f)
         val toneBoost = when (tone) {
             TextTone.SHOUT -> 1.08f
-            TextTone.SFX -> 1.12f
+            TextTone.SFX -> 1.14f
             TextTone.THOUGHT -> 0.94f
+            TextTone.NARRATION -> 0.96f
             TextTone.NORMAL -> 1.0f
         }
         val baseUnit = max(14f, min(imgW, imgH) / 56f)
@@ -929,7 +1116,7 @@ object ReaderBubbleRedrawer {
         val maxPx = max(minPx + 4f, baseUnit * 2.25f * scale * toneBoost)
 
         val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-            this.typeface = typeface
+            this.typeface = if (tone == TextTone.NARRATION) narrationTypeface else typeface
             if (tone == TextTone.SHOUT || tone == TextTone.SFX) isFakeBoldText = true
             if (tone == TextTone.THOUGHT || tone == TextTone.SFX) textSkewX = -0.16f
             if (availW < 120) letterSpacing = -0.015f
@@ -960,8 +1147,34 @@ object ReaderBubbleRedrawer {
         }
 
         paint.textSize = best
-        val fillLayout = buildShapedLayout(text, availW, availH, paint, item, useOvalIndents)
-        val offsetX = targetRect.left + padH.toFloat()
+        var chosenW = availW
+        var fillLayout = buildShapedLayout(text, chosenW, availH, paint, item, useOvalIndents)
+
+        // Diamond comic line shaping: tighten width slightly if the last line is a tiny orphan/widow
+        if (fillLayout.lineCount in 2..5 && !useOvalIndents) {
+            val maxLineW = (0 until fillLayout.lineCount).maxOf { fillLayout.getLineWidth(it) }.coerceAtLeast(1f)
+            val lastLineW = fillLayout.getLineWidth(fillLayout.lineCount - 1)
+            if (lastLineW / maxLineW < 0.34f) {
+                for (factor in floatArrayOf(0.90f, 0.84f, 0.78f)) {
+                    val trialW = (availW * factor).roundToInt().coerceAtLeast(36)
+                    val trial = buildBalancedLayout(text, trialW, paint, null, null)
+                    if (trial.lineCount == fillLayout.lineCount &&
+                        trial.height <= availH &&
+                        !hasMidWordBreak(text, trial)
+                    ) {
+                        val trialLast = trial.getLineWidth(trial.lineCount - 1)
+                        val trialMax = (0 until trial.lineCount).maxOf { trial.getLineWidth(it) }.coerceAtLeast(1f)
+                        if (trialLast / trialMax > lastLineW / maxLineW + 0.08f) {
+                            chosenW = trialW
+                            fillLayout = trial
+                        }
+                    }
+                }
+            }
+        }
+
+        val extraHorizontalCenter = max(0f, (availW - chosenW) / 2f)
+        val offsetX = targetRect.left + padH + extraHorizontalCenter
 
         // Optical vertical centering for crisp single-line shouts & short reactions
         val opticalYShift = if (fillLayout.lineCount == 1) {
@@ -980,18 +1193,41 @@ object ReaderBubbleRedrawer {
             )
 
         canvas.save()
+        if (tone == TextTone.SFX) {
+            val pivotX = offsetX + chosenW / 2f
+            val pivotY = offsetY + fillLayout.height / 2f
+            val tilt = if (item.ocrRect.centerX() < imgW / 2) -8f else 8f
+            canvas.rotate(tilt, pivotX, pivotY)
+        }
         canvas.translate(offsetX, offsetY)
         if (!item.usesCleanPaperFill || tone == TextTone.SFX) {
             val strokePaint = TextPaint(paint).apply {
                 style = Paint.Style.STROKE
                 strokeJoin = Paint.Join.ROUND
-                strokeWidth = max(3f, best * 0.18f)
+                strokeWidth = max(3f, best * (if (tone == TextTone.SFX) 0.22f else 0.18f))
                 color = if (item.isDarkBubble) Color.rgb(16, 16, 20) else Color.rgb(252, 252, 250)
             }
-            buildShapedLayout(text, availW, availH, strokePaint, item, useOvalIndents).draw(canvas)
+            buildShapedLayout(
+                text,
+                chosenW,
+                availH,
+                strokePaint,
+                item,
+                useOvalIndents && chosenW == availW,
+            ).draw(canvas)
         }
         fillLayout.draw(canvas)
         canvas.restore()
+    }
+
+    private fun hasMidWordBreak(text: String, layout: StaticLayout): Boolean {
+        for (line in 0 until layout.lineCount - 1) {
+            val end = layout.getLineEnd(line)
+            if (end in 1 until text.length) {
+                if (text[end - 1].isLetterOrDigit() && text[end].isLetterOrDigit()) return true
+            }
+        }
+        return false
     }
 
     private fun resolveArtworkCollision(candidate: Rect, placed: List<Rect>, imgH: Int) {

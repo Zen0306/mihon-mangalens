@@ -37,6 +37,7 @@ fun ReaderPageActionsDialog(
     onSave: () -> Unit,
     showTranslateActions: Boolean = false,
     onEditBubbles: () -> Unit = {},
+    onComparePage: () -> Unit = {},
     onRetranslatePage: () -> Unit = {},
 ) {
     var showSetCoverDialog by remember { mutableStateOf(false) }
@@ -95,6 +96,15 @@ fun ReaderPageActionsDialog(
                         onClick = {
                             onDismissRequest()
                             onEditBubbles()
+                        },
+                    )
+                    ActionButton(
+                        modifier = Modifier.weight(1f),
+                        title = "Compare",
+                        icon = MaterialSymbols.Rounded.Photo,
+                        onClick = {
+                            onDismissRequest()
+                            onComparePage()
                         },
                     )
                     ActionButton(

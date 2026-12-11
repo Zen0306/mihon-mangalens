@@ -92,6 +92,7 @@ import eu.kanade.presentation.reader.ReadingModeSelectDialog
 import eu.kanade.presentation.reader.appbars.ReaderAppBars
 import eu.kanade.presentation.reader.components.ChapterNavigatorType
 import eu.kanade.presentation.reader.settings.BubbleEditorDialog
+import eu.kanade.presentation.reader.settings.CompareSplitDialog
 import eu.kanade.presentation.reader.settings.ReaderSettingsDialog
 import eu.kanade.presentation.util.LEGACY_STORAGE_PERMISSION
 import eu.kanade.presentation.util.hasLegacyStoragePermission
@@ -111,6 +112,7 @@ import eu.kanade.tachiyomi.ui.reader.setting.ReaderOrientation
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderPreferences
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderSettingsViewModel
 import eu.kanade.tachiyomi.ui.reader.setting.ReadingMode
+import eu.kanade.tachiyomi.ui.reader.translate.ComparePageData
 import eu.kanade.tachiyomi.ui.reader.translate.PageTranslationMetadata
 import eu.kanade.tachiyomi.ui.reader.translate.ReaderBubbleRedrawer
 import eu.kanade.tachiyomi.ui.reader.translate.ReaderGlossaryProcessor
@@ -203,6 +205,7 @@ class ReaderActivity : BaseActivity() {
     private var isKeyHeld = false
 
     private val bubbleEditorTargetFlow = MutableStateFlow<Pair<ReaderPage, PageTranslationMetadata>?>(null)
+    private val comparePageDataFlow = MutableStateFlow<ComparePageData?>(null)
 
     /**
      * Called when the activity is created. Initializes the presenter and configuration.
@@ -385,6 +388,7 @@ class ReaderActivity : BaseActivity() {
             }
 
             val bubbleEditorTarget by bubbleEditorTargetFlow.collectAsState()
+            val comparePageData by comparePageDataFlow.collectAsState()
             var customFontTick by remember { mutableIntStateOf(0) }
             var cacheStatsTick by remember { mutableIntStateOf(0) }
 
@@ -495,6 +499,14 @@ class ReaderActivity : BaseActivity() {
                         onEditCurrentPageBubbles = {
                             openBubbleEditorForCurrentPage()
                         },
+                        onCompareCurrentPage = {
+                            openCompareSplitForCurrentPage()
+                        },
+                        onAutoDetectGlossary = {
+                            val pages = state.viewerChapters?.currChapter?.pages
+                            val mangaId = state.manga?.id ?: 0L
+                            pageTranslator.autoExtractChapterGlossary(pages, mangaId)
+                        },
                         onTestApiKey = { id ->
                             pageTranslator.testCurrentApiKey(id)
                         },
@@ -597,6 +609,9 @@ class ReaderActivity : BaseActivity() {
                                 }
                             }
                         },
+                        onComparePage = {
+                            openCompareSplitForCurrentPage(dialog.page)
+                        },
                         onRetranslatePage = {
                             pageTranslator.retranslateSinglePage(dialog.page) {
                                 viewModel.reloadForTranslationChange()
@@ -612,9 +627,12 @@ class ReaderActivity : BaseActivity() {
             val activeEditor = bubbleEditorTarget
             if (activeEditor != null) {
                 val (targetPage, meta) = activeEditor
+                val editorMangaId = state.manga?.id ?: targetPage.chapter.chapter.mangaId
+                val editorSourceLang = pageTranslator.currentConfig(editorMangaId).sourceLang
                 BubbleEditorDialog(
                     metadata = meta,
                     mangaTitle = state.manga?.title,
+                    sourceLang = editorSourceLang,
                     onDismissRequest = { bubbleEditorTargetFlow.value = null },
                     onApplyEdits = { editedRecords ->
                         bubbleEditorTargetFlow.value = null
@@ -647,6 +665,15 @@ class ReaderActivity : BaseActivity() {
                             readerPreferences.autoTranslateMangaGlossaries.set(nextJson)
                         }
                     },
+                )
+            }
+
+            val activeCompare = comparePageData
+            if (activeCompare != null) {
+                CompareSplitDialog(
+                    data = activeCompare,
+                    onDismissRequest = { comparePageDataFlow.value = null },
+                    onOpenBubbleEditor = { openBubbleEditorForCurrentPage() },
                 )
             }
         }
@@ -758,6 +785,24 @@ class ReaderActivity : BaseActivity() {
             } else {
                 menuToggleToast?.cancel()
                 menuToggleToast = toast("No translated bubbles saved on this page yet")
+            }
+        }
+    }
+
+    private fun openCompareSplitForCurrentPage(explicitPage: ReaderPage? = null) {
+        val state = viewModel.state.value
+        val targetPage = explicitPage ?: run {
+            val pages = state.viewerChapters?.currChapter?.pages
+            val idx = (state.currentPage - 1).coerceAtLeast(0)
+            pages?.getOrNull(idx)
+        } ?: return
+        lifecycleScope.launch {
+            val data = pageTranslator.loadComparePageData(targetPage)
+            if (data != null) {
+                comparePageDataFlow.value = data
+            } else {
+                menuToggleToast?.cancel()
+                menuToggleToast = toast("Translate this page first to compare Raw vs Translated")
             }
         }
     }
@@ -944,6 +989,12 @@ class ReaderActivity : BaseActivity() {
             Key.E -> {
                 if (isUp) {
                     openBubbleEditorForCurrentPage()
+                }
+                return true
+            }
+            Key.C -> {
+                if (isUp) {
+                    openCompareSplitForCurrentPage()
                 }
                 return true
             }
